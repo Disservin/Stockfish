@@ -319,6 +319,11 @@ bool Search::Worker::iterative_deepening() {
     usize multiPV = usize(options["MultiPV"]);
     Skill skill(options["Skill Level"], options["UCI_LimitStrength"] ? int(options["UCI_Elo"]) : 0);
 
+    // Contempt is for the side to move at the root, so the opponent gets the opposite
+    const Color rootColor    = rootPos.side_to_move();
+    drawContempt[rootColor]  = int(options["DrawContempt"]);
+    drawContempt[~rootColor] = -drawContempt[rootColor];
+
     // When playing with strength handicap enable MultiPV search that we will
     // use behind-the-scenes to retrieve a set of possible moves.
     if (skill.enabled())
@@ -1931,7 +1936,8 @@ TimePoint Search::Worker::elapsed() const {
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
 Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable,
+                          drawContempt[pos.side_to_move()]);
 }
 
 namespace {

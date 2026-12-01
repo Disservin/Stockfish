@@ -37,14 +37,41 @@ namespace Stockfish {
 
 Value scale_evaluation(Value nnue, const Position& pos);
 
+// Probability in [0, 1] that the game ends in a draw, from the draw head's output
+static double draw_probability(i32 drawLogit) {
+    return 1.0 / (1.0 + std::exp(-double(drawLogit) / Eval::NNUE::DrawLogitOne));
+}
+
+// drawContempt is the value, for the side to move, of a game that is certain
+// to be decisive rather than drawn. Positive values steer away from drawish
+// positions, negative values towards them. Search passes it with opposite signs
+// for the two sides, so it acts as contempt for the side to move at the root.
+// A position certain to be drawn gets no bonus, which keeps evals consistent
+// with the score of actual draws (repetition, stalemate and so on).
 Value Eval::evaluate(const Eval::NNUE::Network&     network,
                      const Position&                pos,
                      Eval::NNUE::AccumulatorStack&  accumulators,
-                     Eval::NNUE::AccumulatorCaches& caches) {
+                     Eval::NNUE::AccumulatorCaches& caches,
+                     int                            drawContempt) {
 
     assert(!pos.checkers());
-    Value nnue = network.evaluate(pos, accumulators, caches);
-    return scale_evaluation(nnue, pos);
+
+    if (!drawContempt)
+    {
+        Value nnue = network.evaluate(pos, accumulators, caches);
+        return scale_evaluation(nnue, pos);
+    }
+
+    i32   drawLogit;
+    Value nnue = network.evaluate(pos, accumulators, caches, &drawLogit);
+    int   v    = scale_evaluation(nnue, pos);
+
+    int bonus = int(drawContempt * (1.0 - draw_probability(drawLogit)));
+
+    // Damp the bonus like the evaluation when shuffling
+    bonus -= bonus * pos.rule50_count() / 189;
+
+    return std::clamp(v + bonus, VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1);
 }
 
 // Applies material and rule50 scaling to the raw NNUE eval
@@ -82,10 +109,14 @@ std::string Eval::trace(Position& pos, const Eval::NNUE::Network& network) {
 
     ss << std::showpoint << std::showpos << std::fixed << std::setprecision(2) << std::setw(15);
 
-    Value nnue = network.evaluate(pos, *accumulators, *caches);
+    i32   drawLogit;
+    Value nnue = network.evaluate(pos, *accumulators, *caches, &drawLogit);
     Value s_v  = scale_evaluation(nnue, pos);  // requires stm perspective
 
     ss << "NNUE evaluation          " << nnue << " (side to move, internal units)\n";
+    ss << "NNUE draw logit          " << drawLogit << " (quantized)\n";
+    ss << "NNUE draw probability   " << std::noshowpos << 100.0 * draw_probability(drawLogit)
+       << std::showpos << "%\n";
 
     nnue = pos.side_to_move() == WHITE ? nnue : -nnue;
     s_v  = pos.side_to_move() == WHITE ? s_v : -s_v;

@@ -49,6 +49,10 @@ constexpr int       L3 = 32;
 constexpr IndexType RawLayerStacks = 192;
 constexpr IndexType LayerStacks    = RawLayerStacks;
 
+// The draw head's output per unit of logit: its inputs are scaled by HiddenOneVal
+// and its weights by 2^(WeightScaleBits + 1), like fc_2.
+constexpr i32 DrawLogitOne = HiddenOneVal * (1 << WeightScaleBits) * 2;
+
 struct NetworkArchitecture {
     static constexpr IndexType TransformedFeatureDimensions = L1;
     static constexpr int       FC_0_OUTPUTS                 = L2;
@@ -61,6 +65,8 @@ struct NetworkArchitecture {
     Layers::SqrClippedReLU<FC_1_OUTPUTS, WeightScaleBits>                          ac_sqr_1;
     Layers::ClippedReLU<FC_1_OUTPUTS, WeightScaleBits>                             ac_1;
     Layers::AffineTransform<FC_0_OUTPUTS * 2 + FC_1_OUTPUTS * 2, 1>                fc_2;
+    // Logit of the probability that the game ends in a draw, from fc_2's inputs
+    Layers::AffineTransform<FC_0_OUTPUTS * 2 + FC_1_OUTPUTS * 2, 1> fc_draw;
 
     // Hash value embedded in the evaluation file
     static constexpr u32 get_hash_value() {
@@ -75,6 +81,7 @@ struct NetworkArchitecture {
         hashValue = decltype(fc_1)::get_hash_value(hashValue);
         hashValue = decltype(ac_1)::get_hash_value(hashValue);
         hashValue = decltype(fc_2)::get_hash_value(hashValue);
+        hashValue = decltype(fc_draw)::get_hash_value(hashValue);
 
         return hashValue;
     }
@@ -83,24 +90,28 @@ struct NetworkArchitecture {
     bool read_parameters(std::istream& stream) {
         return fc_0.read_parameters(stream) && ac_0.read_parameters(stream)
             && fc_1.read_parameters(stream) && ac_1.read_parameters(stream)
-            && fc_2.read_parameters(stream);
+            && fc_2.read_parameters(stream) && fc_draw.read_parameters(stream);
     }
 
     // Write network parameters
     bool write_parameters(std::ostream& stream) const {
         return fc_0.write_parameters(stream) && ac_0.write_parameters(stream)
             && fc_1.write_parameters(stream) && ac_1.write_parameters(stream)
-            && fc_2.write_parameters(stream);
+            && fc_2.write_parameters(stream) && fc_draw.write_parameters(stream);
     }
 
+    // When drawLogit is given, it also receives the draw head's output, in units of
+    // DrawLogitOne. Otherwise the draw head is skipped.
     i32 propagate(const TransformedFeatureType* transformedFeatures,
-                  const NNZInfo<L1>&            nnzInfo) const {
+                  const NNZInfo<L1>&            nnzInfo,
+                  i32*                          drawLogit = nullptr) const {
         struct alignas(CacheLineSize) Buffer {
             alignas(CacheLineSize) typename decltype(fc_0)::OutputBuffer fc_0_out;
             alignas(CacheLineSize) typename decltype(ac_sqr_0)::OutputType
               concat_buffer[ceil_to_multiple<IndexType>(FC_0_OUTPUTS * 2 + FC_1_OUTPUTS * 2, 32)];
             alignas(CacheLineSize) typename decltype(fc_1)::OutputBuffer fc_1_out;
             alignas(CacheLineSize) typename decltype(fc_2)::OutputBuffer fc_2_out;
+            alignas(CacheLineSize) typename decltype(fc_draw)::OutputBuffer fc_draw_out;
         };
 
         Buffer buffer;
@@ -124,6 +135,12 @@ struct NetworkArchitecture {
 #endif
 
         fc_2.propagate(buffer.concat_buffer, buffer.fc_2_out);
+
+        if (drawLogit)
+        {
+            fc_draw.propagate(buffer.concat_buffer, buffer.fc_draw_out);
+            *drawLogit = buffer.fc_draw_out[0];
+        }
 
         static_assert(FC_0_OUTPUTS >= 2);
         i32 fwdOut = buffer.fc_2_out[0];
@@ -150,6 +167,7 @@ struct NetworkArchitecture {
         // hash_combine(h, ac_sqr_1.get_content_hash()); TODO
         hash_combine(h, ac_1.get_content_hash());
         hash_combine(h, fc_2.get_content_hash());
+        hash_combine(h, fc_draw.get_content_hash());
         hash_combine(h, get_hash_value());
         return h;
     }

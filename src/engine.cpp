@@ -118,6 +118,10 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 
     options.add("UCI_ShowWDL", Option(false));
 
+    // Bonus, in internal units, for positions the net's draw head thinks are
+    // certain to be decisive. Positive avoids draws, negative seeks them.
+    options.add("DrawContempt", Option(0, -1000, 1000));
+
     options.add(  //
       "SyzygyPath", Option("", [](const Option& o) {
           Tablebases::init(o);
