@@ -43,7 +43,7 @@ using PSQFeatureSet    = Features::K32H3;
 
 // Number of input feature dimensions after conversion
 constexpr IndexType L1 = 512;
-constexpr int       L2 = 32;
+constexpr int       L2 = 64;
 constexpr int       L3 = 32;
 
 constexpr IndexType RawLayerStacks = 192;
