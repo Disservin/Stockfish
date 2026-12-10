@@ -80,6 +80,7 @@ UCIEngine::UCIEngine(CommandLine cli_) :
 
 void UCIEngine::init_search_update_listeners() {
     engine.set_on_iter([](const auto& i) { on_iter(i); });
+    engine.set_on_update_stats([](const auto& i) { on_update_stats(i); });
     engine.set_on_update_no_moves([](const auto& i) { on_update_no_moves(i); });
     engine.set_on_update_full(
       [this](const auto& i) { on_update_full(i, engine.get_options()["UCI_ShowWDL"]); });
@@ -323,6 +324,7 @@ void UCIEngine::benchmark(std::istream& args) {
 
     engine.set_on_update_full([](const auto&) {});
     engine.set_on_iter([](const auto&) {});
+    engine.set_on_update_stats([](const auto&) {});
     engine.set_on_update_no_moves([](const auto&) {});
     engine.set_on_bestmove([](const auto&, const auto&) {});
     engine.set_on_verify_network([](const auto&) {});
@@ -678,6 +680,19 @@ void UCIEngine::on_iter(const Engine::InfoIter& info) {
     ss << " depth " << info.depth                     //
        << " currmove " << info.currmove               //
        << " currmovenumber " << info.currmovenumber;  //
+
+    sync_cout << ss.str() << sync_endl;
+}
+
+void UCIEngine::on_update_stats(const Engine::InfoStats& info) {
+    std::stringstream ss;
+
+    ss << "info"
+       << " nodes " << info.nodes        //
+       << " nps " << info.nps            //
+       << " hashfull " << info.hashfull  //
+       << " tbhits " << info.tbHits      //
+       << " time " << info.timeMs;       //
 
     sync_cout << ss.str() << sync_endl;
 }

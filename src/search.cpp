@@ -2171,6 +2171,27 @@ void SearchManager::check_time(Search::Worker& worker) {
     {
         lastInfoTime = tick;
         dbg_print();
+
+        // Show regular updates from the engine to any GUIs, cap to
+        // infinite analysis mode.
+        if (worker.limits.infinite && updates.onUpdateStats)
+        {
+            const TimePoint time = std::max(TimePoint(1), tm.elapsed_time());
+
+            const u64 nodes  = worker.threads.nodes_searched();
+            const u64 tbHits = worker.threads.tb_hits() +  //
+                               (worker.tbConfig.rootInTB ? worker.rootMoves.size() : 0);
+
+            InfoStats info;
+
+            info.timeMs   = time;
+            info.nodes    = nodes;
+            info.nps      = nodes * 1000 / time;
+            info.tbHits   = tbHits;
+            info.hashfull = worker.tt.hashfull();
+
+            updates.onUpdateStats(info);
+        }
     }
 
     // We should not stop pondering until told so by the GUI

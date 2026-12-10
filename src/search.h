@@ -235,6 +235,14 @@ struct InfoFull: InfoShort {
     int              hashfull;
 };
 
+struct InfoStats {
+    usize timeMs;
+    usize nodes;
+    usize nps;
+    usize tbHits;
+    int   hashfull;
+};
+
 struct InfoIteration {
     int              depth;
     std::string_view currmove;
@@ -276,6 +284,7 @@ class SearchManager {
     using UpdateShort    = std::function<void(const InfoShort&)>;
     using UpdateFull     = std::function<void(const InfoFull&)>;
     using UpdateIter     = std::function<void(const InfoIteration&)>;
+    using UpdateStats    = std::function<void(const InfoStats&)>;
     using UpdateBestmove = std::function<void(std::string_view, std::string_view)>;
     using UpdateStart    = std::function<void()>;
 
@@ -283,6 +292,7 @@ class SearchManager {
         UpdateShort    onUpdateNoMoves;
         UpdateFull     onUpdateFull;
         UpdateIter     onIter;
+        UpdateStats    onUpdateStats;
         UpdateBestmove onBestmove;
         UpdateStart    onStart;
     };

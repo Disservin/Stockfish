@@ -178,6 +178,10 @@ void Engine::set_on_iter(std::function<void(const Engine::InfoIter&)>&& f) {
     updateContext.onIter = std::move(f);
 }
 
+void Engine::set_on_update_stats(std::function<void(const Engine::InfoStats&)>&& f) {
+    updateContext.onUpdateStats = std::move(f);
+}
+
 void Engine::set_on_bestmove(std::function<void(std::string_view, std::string_view)>&& f) {
     updateContext.onBestmove = std::move(f);
 }
