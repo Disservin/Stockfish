@@ -383,6 +383,7 @@ class Worker {
     RootMoves rootMoves;
     Depth     rootDepth;
     bool      seekMate = false;
+    bool      analysisMode = false;
 
     PVMoves lastIterationIdxPV;
 

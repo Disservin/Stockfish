@@ -339,6 +339,9 @@ bool Search::Worker::iterative_deepening() {
         for (int i = 0; i < UINT_16_HISTORY_SIZE; i++)
             mainHistory[c][i] = mainHistory[c][i] * 720 / 1024;
 
+    // Analysis mode is used by GUIs for (retrograde) analysis, never in games
+    analysisMode = limits.infinite || limits.mate;
+
     // Iterative deepening loop until requested to stop or the target depth is reached
     while (rootDepth + 1 < MAX_PLY && !threads.stop
            && !(limits.depth && mainThread && rootDepth >= limits.depth))
@@ -346,7 +349,12 @@ bool Search::Worker::iterative_deepening() {
         rootDepth++;
 
         // Do not tune these values. They are not intended for playing strength.
+        // In analysis mode (go infinite / go mate), which never occurs in games,
+        // seek mates earlier. Helper threads with odd index are even more eager,
+        // diversifying the search towards forcing lines.
         int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
+        if (analysisMode)
+            seekMateThreshold = (threadIdx % 2 ? 300 : 500) + 110000 / (rootDepth * rootDepth);
 
         // Signal the start of a new iteration
         if (mainThread)
