@@ -19,6 +19,7 @@
 #ifndef POSITION_H_INCLUDED
 #define POSITION_H_INCLUDED
 
+#include <vector>
 #include <array>
 #include <cassert>
 #include <iosfwd>
@@ -161,6 +162,8 @@ class Position {
     Value non_pawn_material(Color c) const;
     Value non_pawn_material() const;
     int   rep_window() const;
+    // Positions relevant to a repetition claim, oldest first (current board excluded).
+    std::vector<Key> repetition_history() const;
     bool  dtz_is_dtm() const;  // Pawnless && (3-men || 4-men-minors-only)
 
     // Position consistency check, for debugging

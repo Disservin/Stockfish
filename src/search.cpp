@@ -198,6 +198,8 @@ void Search::Worker::ensure_network_replicated() {
 
 void Search::Worker::start_searching() {
 
+    verifiedPV.clear();
+    verifiedScore = VALUE_NONE;
     accumulatorStack.reset();
 
     // Non-main threads go directly to iterative_deepening()
@@ -254,6 +256,35 @@ void Search::Worker::start_searching() {
 
     if (!limits.depth && !skill.enabled())
         bestThread = threads.get_best_thread()->worker.get();
+
+    // All workers are idle here. Seed the verifier with the line actually
+    // selected for the GUI, even when a different worker produced it.
+    Worker& verifier = *(*(threads.begin() + (threads.size() > 1)))->worker;
+    const RootMove& selected = bestThread->rootMoves[0];
+    if (limits.infinite && options["Mate Proof Graph"] && !selected.is_inexact()
+        && limits.searchmoves.empty() && selected.score != -VALUE_INFINITE
+        && is_mate_or_mated(selected.score))
+    {
+        verifier.mateProof.trim();
+        verifier.mateProof.seed(rootPos,
+                                {selected.score > 0 ? rootPos.side_to_move() : ~rootPos.side_to_move(),
+                                 VALUE_MATE - std::abs(selected.score), Move::none()}, selected.pv);
+    }
+
+    if (!verifier.verifiedPV.empty()
+        && (selected.is_inexact() || !is_mate_or_mated(selected.score)
+            || (verifier.verifiedScore > 0 && verifier.verifiedScore > selected.score)))
+    {
+        auto& moves = bestThread->rootMoves;
+        Utility::move_to_front(moves, [&](const RootMove& rm) {
+            return rm == verifier.verifiedPV.front();
+        });
+        moves[0].pv = verifier.verifiedPV;
+        moves[0].score = moves[0].uciScore = verifier.verifiedScore;
+        moves[0].inexactLower = verifier.verifiedScore > 0;
+        moves[0].inexactUpper = verifier.verifiedScore < 0;
+        uciPvSent = false;
+    }
 
     main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
     main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore;
@@ -339,6 +370,21 @@ bool Search::Worker::iterative_deepening() {
         for (int i = 0; i < UINT_16_HISTORY_SIZE; i++)
             mainHistory[c][i] = mainHistory[c][i] * 720 / 1024;
 
+    const bool verifyMate = limits.infinite && options["Mate Proof Graph"]
+                         && threadIdx == usize(threads.size() > 1) && multiPV == 1
+                         && limits.searchmoves.empty() && !skill.enabled();
+    std::optional<MateProofGraph::Goal> proofGoal;
+    int reportedBound = MAX_PLY;
+    if (verifyMate)
+    {
+        mateProof.trim();
+        proofGoal = mateProof.target(rootPos);
+        if (proofGoal && !tbConfig.rootInTB)
+            Utility::move_to_front(rootMoves, [&](const RootMove& rm) {
+                return rm == proofGoal->move;
+            });
+    }
+
     // Iterative deepening loop until requested to stop or the target depth is reached
     while (rootDepth + 1 < MAX_PLY && !threads.stop
            && !(limits.depth && mainThread && rootDepth >= limits.depth))
@@ -347,6 +393,11 @@ bool Search::Worker::iterative_deepening() {
 
         // Do not tune these values. They are not intended for playing strength.
         int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
+
+        // Let half the helpers look for mate earlier in sparse queen endings.
+        if ((threadIdx & 1) && rootPos.count<ALL_PIECES>() <= 12
+            && rootPos.count<QUEEN>(WHITE) == 1 && rootPos.count<QUEEN>(BLACK) == 1)
+            seekMateThreshold = 200 + 40000 / (rootDepth * rootDepth);
 
         // Signal the start of a new iteration
         if (mainThread)
@@ -539,6 +590,21 @@ bool Search::Worker::iterative_deepening() {
                 break;
         }
 
+        if (verifyMate && !threads.stop)
+        {
+            const RootMove& rm = rootMoves.front();
+            mateProof.trim();
+            if (!rm.is_inexact() && rm.score != -VALUE_INFINITE && is_mate_or_mated(rm.score))
+            {
+                proofGoal = MateProofGraph::Goal{
+                  rm.score > 0 ? rootPos.side_to_move() : ~rootPos.side_to_move(),
+                  VALUE_MATE - std::abs(rm.score), rm.pv.front()};
+                mateProof.seed(rootPos, *proofGoal, rm.pv);
+            }
+            if (proofGoal)
+                resume_mate_proof(*proofGoal, reportedBound);
+        }
+
         const bool forgottenMate = lastBestMoveScore != -VALUE_INFINITE
                                 && is_mate_or_mated(lastBestMoveScore)
                                 && (std::abs(rootMoves[0].score) < std::abs(lastBestMoveScore)
@@ -693,7 +759,48 @@ bool Search::Worker::iterative_deepening() {
         }
     }
 
+    // Infinite analysis can finish iterative deepening at MAX_PLY. Use the
+    // remaining analysis time to discharge outstanding defenses.
+    while (proofGoal && !threads.stop && resume_mate_proof(*proofGoal, reportedBound))
+    {}
+
+    if (proofGoal && verifiedPV.empty())
+    {
+        std::vector<Move> frontier;
+        mateProof.frontier(rootPos, proofGoal->winner, proofGoal->plies, frontier);
+        if (!frontier.empty())
+        {
+            std::string line;
+            for (Move move : frontier)
+                line += " " + UCIEngine::move(move, rootPos.is_chess960());
+            sync_cout << "info string Unverified mate branch:" << line << sync_endl;
+        }
+    }
+
     return uciPvSent;
+}
+
+bool Search::Worker::resume_mate_proof(MateProofGraph::Goal goal, int& reportedBound) {
+    if (goal.plies >= reportedBound)
+        return false;
+    mateProof.trim();
+    int budget = 1024;
+    int bound = mateProof.verify(rootPos, goal.winner, goal.plies, budget,
+                                 [&] { return bool(threads.stop); },
+                                 [&](const Position& pos) {
+                                     auto [hit, data, writer] = tt.probe(pos.key());
+                                     return hit ? data.move : Move::none();
+                                 });
+    if (bound >= 0)
+    {
+        reportedBound = bound;
+        verifiedPV.clear();
+        mateProof.line(rootPos, goal.winner, goal.plies, verifiedPV);
+        verifiedScore = goal.winner == rootPos.side_to_move() ? mate_in(bound) : mated_in(bound);
+        sync_cout << "info string Mate proof: " << (goal.winner == WHITE ? "White" : "Black")
+                  << " mates within " << bound << (bound == 1 ? " ply" : " plies") << sync_endl;
+    }
+    return bound == MateProofGraph::Pending;
 }
 
 void Search::Worker::do_move(
@@ -740,6 +847,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
+    mateProof.clear();
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
@@ -1225,6 +1333,11 @@ moves_loop:  // When in check, search starts here
         if (ss->ttPv)
             r += 958;
 
+        // Give quiet maneuvers more depth near the root in sparse queen endings.
+        if (ss->ply < 4 && !capture && !givesCheck && pos.count<ALL_PIECES>() <= 12
+            && pos.count<QUEEN>(WHITE) == 1 && pos.count<QUEEN>(BLACK) == 1)
+            r -= 2048;
+
         // Step 15. Pruning at shallow depths.
         // Depth conditions are important for mate finding.
         if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue))
@@ -1274,6 +1387,9 @@ moves_loop:  // When in check, search starts here
 
                 // (*Scaler): Generally, lower divisors scale well
                 lmrDepth += history / lmr_divisor(depth);
+                if (ss->ply < 8 && pos.count<ALL_PIECES>() <= 12
+                    && pos.count<QUEEN>(WHITE) == 1 && pos.count<QUEEN>(BLACK) == 1)
+                    lmrDepth += 2;
 
                 Value futilityValue =
                   ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152;

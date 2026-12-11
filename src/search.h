@@ -31,6 +31,7 @@
 #include <vector>
 #include <cstring>
 
+#include "mateproof.h"
 #include "history.h"
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
@@ -343,6 +344,10 @@ class Worker {
     ContinuationHistory (&continuationHistory)[2][2];
 
    private:
+    bool resume_mate_proof(MateProofGraph::Goal goal, int& reportedBound);
+    MateProofGraph mateProof;
+    RootPVMoves    verifiedPV;
+    Value          verifiedScore = VALUE_NONE;
     bool iterative_deepening();
 
     void

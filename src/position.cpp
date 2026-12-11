@@ -1581,6 +1581,14 @@ bool Position::see_ge(Move m, int threshold) const {
     return bool(res);
 }
 
+std::vector<Key> Position::repetition_history() const {
+    std::vector<Key> history;
+    history.reserve(st->repWindow);
+    for (int i = st->repWindow; i > 0; --i)
+        history.push_back(stateInfos[(stateIdx - i) & (MAX_HIST - 1)].key);
+    return history;
+}
+
 // Tests whether the position is drawn by 50-move rule
 // or by repetition. It does not detect stalemates.
 bool Position::is_draw(int ply) const {
