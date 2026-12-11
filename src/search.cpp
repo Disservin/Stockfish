@@ -346,7 +346,7 @@ bool Search::Worker::iterative_deepening() {
         rootDepth++;
 
         // Do not tune these values. They are not intended for playing strength.
-        int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
+        int seekMateThreshold = 500 + 25000 / (rootDepth * rootDepth);
 
         // Signal the start of a new iteration
         if (mainThread)
