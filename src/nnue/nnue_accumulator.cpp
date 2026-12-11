@@ -79,7 +79,8 @@ void AccumulatorStack::reset() noexcept {
     new (&accumulators[0].dirtyThreats) DirtyThreats;
     new (&accumulators[0].dirtyPawnPairs) DirtyPawnPairs;
     accumulators[0].computed.fill(false);
-    size = 1;
+    size             = 1;
+    kingSafety.valid = false;
 }
 
 Dirties& AccumulatorStack::push(const Position& pos) noexcept {
@@ -493,6 +494,26 @@ apply_features(IndexType j, Tile acc, const u16* indices, int count, const i8* w
     for (; i < count; ++i)
         acc = apply_feature_single<sign>(j, acc, &weights[usize(indices[i]) * Dimensions]);
     return acc;
+}
+
+// Adds and removes king safety weight rows of one perspective.
+void apply_king_safety(const FeatureTransformer&              featureTransformer,
+                       const KingSafetyFeatureSet::IndexList& removed,
+                       const KingSafetyFeatureSet::IndexList& added,
+                       std::array<i16, L1>&                   accumulation) {
+
+    if (removed.size() == 0 && added.size() == 0)
+        return;
+
+    const i8* weights = featureTransformer.kingSafetyWeights.data();
+
+    for (IndexType j = 0; j < Dimensions; increment_index(j))
+    {
+        Tile acc = load_tile(j, accumulation.data());
+        acc      = apply_features<-1>(j, acc, removed.begin(), int(removed.size()), &weights[j]);
+        acc      = apply_features<+1>(j, acc, added.begin(), int(added.size()), &weights[j]);
+        store_tile(j, accumulation.data(), acc);
+    }
 }
 
 // Applies one sign's psq and threat/pp rows. With paired widening, an odd row is held back
@@ -1026,5 +1047,54 @@ void update_accumulator_refresh_cache(Color                     perspective,
 }
 
 }
+
+const std::array<std::array<i16, L1>, COLOR_NB>&
+AccumulatorStack::evaluate_king_safety(const Position&           pos,
+                                       const FeatureTransformer& featureTransformer) noexcept {
+
+    KingSafetyFeatureSet::State state;
+    KingSafetyFeatureSet::compute_state(pos, state);
+
+    auto& ks = kingSafety;
+
+    if (!ks.valid)
+    {
+        for (auto& acc : ks.accumulation)
+            acc.fill(0);
+        for (auto& kingState : ks.state)
+            kingState.fill(0);
+        ks.valid = true;
+    }
+
+    if (ks.state == state)
+        return ks.accumulation;
+
+    for (Color perspective : {WHITE, BLACK})
+    {
+        KingSafetyFeatureSet::IndexList removed, added;
+
+        for (Color king : {WHITE, BLACK})
+            for (int slot = 0; slot < int(KingSafetyFeatureSet::NumSlots); ++slot)
+            {
+                const int before = ks.state[king][slot];
+                const int after  = state[king][slot];
+
+                if (before == after)
+                    continue;
+                if (before)
+                    removed.push_back(
+                      KingSafetyFeatureSet::make_index(perspective, king, slot, before));
+                if (after)
+                    added.push_back(KingSafetyFeatureSet::make_index(perspective, king, slot, after));
+            }
+
+        apply_king_safety(featureTransformer, removed, added, ks.accumulation[perspective]);
+    }
+
+    ks.state = state;
+
+    return ks.accumulation;
+}
+
 
 }

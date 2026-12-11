@@ -107,6 +107,11 @@ class AccumulatorStack {
                   // Silence spurious warning on GCC 10
                   [[maybe_unused]] AccumulatorCaches& cache) noexcept;
 
+    // Bring the king safety accumulator up to date with the board of pos, and return it.
+    // It holds the sum of the active king safety weight rows (no biases) per perspective.
+    const std::array<std::array<i16, L1>, COLOR_NB>&
+    evaluate_king_safety(const Position& pos, const FeatureTransformer& featureTransformer) noexcept;
+
    private:
     [[nodiscard]] AccumulatorState& mut_latest() noexcept;
 
@@ -137,6 +142,16 @@ class AccumulatorStack {
 
     std::array<AccumulatorState, MaxSize> accumulators;
     usize                                 size = 1;
+
+    // King safety features of the last evaluated position and their accumulator. It is
+    // updated by diffing the features of the new position against the stored ones, so it
+    // is correct for any position, whatever its relation to the previous one. Invalidated by
+    // reset(), which runs before every search, as the network may have changed.
+    struct alignas(CacheLineSize) KingSafetyAccumulator {
+        std::array<std::array<i16, L1>, COLOR_NB> accumulation;
+        KingSafetyFeatureSet::State               state;
+        bool                                      valid = false;
+    } kingSafety;
 };
 
 }  // namespace Stockfish::Eval::NNUE
