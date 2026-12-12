@@ -57,9 +57,8 @@ inline int lmr_divisor(int depth) {
     return 2989 + 6 * (d - 9) * (d - 8);
 }
 
-namespace TB = Tablebases;
-
-void syzygy_extend_pv(const OptionsMap&            options,
+void syzygy_extend_pv(const Tablebases&            tablebases,
+                      const OptionsMap&            options,
                       const Search::LimitsType&    limits,
                       Stockfish::Position&         root,
                       Stockfish::Search::RootMove& rootMove,
@@ -184,6 +183,7 @@ Search::Worker::Worker(SharedState&                   sharedState,
     numaAccessToken(token),
     manager(std::move(sm)),
     options(sharedState.options),
+    tablebases(sharedState.tablebases),
     threads(sharedState.threads),
     tt(sharedState.tt),
     network(sharedState.network),
@@ -984,15 +984,15 @@ Value Search::Worker::search(
             && (piecesCount < tbConfig.cardinality || depth >= tbConfig.probeDepth)
             && pos.rule50_count() == 0 && !pos.can_castle(ANY_CASTLING))
         {
-            TB::ProbeState err;
-            TB::WDLScore   wdl = TB::probe_wdl(pos, &err);
+            auto result = tablebases.probe_wdl(pos);
 
             // Force check of time on the next occasion
             if (is_mainthread())
                 main_manager()->callsCnt = 0;
 
-            if (err != TB::ProbeState::FAIL)
+            if (result)
             {
+                int wdl = result.score;
                 ++tbHits;
 
                 int drawScore = tbConfig.useRule50 ? 1 : 0;
@@ -2189,7 +2189,8 @@ void SearchManager::check_time(Search::Worker& worker) {
 // Keeps the search based PV for as long as it is verified to maintain the game
 // outcome, truncates afterwards. Finally, extends to mate the PV, providing a
 // possible continuation (but not a proven mating line).
-void syzygy_extend_pv(const OptionsMap&         options,
+void syzygy_extend_pv(const Tablebases&         tablebases,
+                      const OptionsMap&         options,
                       const Search::LimitsType& limits,
                       Position&                 root,
                       RootMove&                 rootMove,
@@ -2232,8 +2233,8 @@ void syzygy_extend_pv(const OptionsMap&         options,
         for (const auto& m : MoveList<ALL>(pos))
             legalMoves.emplace_back(m);
 
-        TB::Config config = TB::rank_root_moves(options, pos, legalMoves, false, time_abort);
-        RootMove&  rm     = *std::find(legalMoves.begin(), legalMoves.end(), pvMove);
+        auto      config = tablebases.rank_root_moves(options, pos, legalMoves, false, time_abort);
+        RootMove& rm     = *std::find(legalMoves.begin(), legalMoves.end(), pvMove);
 
         if (legalMoves[0].tbRank != rm.tbRank)
             break;
@@ -2290,7 +2291,7 @@ void syzygy_extend_pv(const OptionsMap&         options,
           [](const Search::RootMove& a, const Search::RootMove& b) { return a.tbRank > b.tbRank; });
 
         // The winning side tries to minimize DTZ, the losing side maximizes it
-        TB::Config config = TB::rank_root_moves(options, pos, legalMoves, true, time_abort);
+        auto config = tablebases.rank_root_moves(options, pos, legalMoves, true, time_abort);
 
         // If DTZ is not available we might not find a mate, so we bail out
         if (!config.rootInTB || config.cardinality > 0)
@@ -2354,7 +2355,8 @@ void SearchManager::output_pv(Search::Worker&           worker,
         // Previous PVs have already been extended. Inexact flags indicate an unreliable PV.
         if (is_decisive(v) && !is_mate_or_mated(v) && !usePreviousScore
             && (!rootMoves[i].is_inexact() || isTBScore))
-            syzygy_extend_pv(worker.options, worker.limits, pos, rootMoves[i], v, multiPV);
+            syzygy_extend_pv(worker.tablebases, worker.options, worker.limits, pos, rootMoves[i], v,
+                             multiPV);
 
         std::string pv;
         for (Move m : usePreviousScore ? rootMoves[i].previousPV : rootMoves[i].pv)

@@ -37,7 +37,7 @@
 #include "numa.h"
 #include "position.h"
 #include "search.h"
-#include "syzygy/tbprobe.h"  // for Stockfish::Depth
+#include "syzygy/tbprobe.h"
 #include "thread.h"
 #include "tt.h"
 #include "types.h"
@@ -125,6 +125,7 @@ class Engine {
     Position pos;
 
     OptionsMap                                        options;
+    Tablebases                                        tablebases;
     ThreadPool                                        threads;
     TranspositionTable                                tt;
     Eval::NNUE::EvalFile                              networkFile;

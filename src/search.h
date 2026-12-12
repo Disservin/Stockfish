@@ -198,17 +198,20 @@ struct LimitsType {
 // This struct is used to easily forward data to the Search::Worker class.
 struct SharedState {
     SharedState(const OptionsMap&                                        optionsMap,
+                const Tablebases&                                        tb,
                 ThreadPool&                                              threadPool,
                 TranspositionTable&                                      transpositionTable,
                 std::map<NumaIndex, SharedHistories>&                    sharedHists,
                 const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& net) :
         options(optionsMap),
+        tablebases(tb),
         threads(threadPool),
         tt(transpositionTable),
         sharedHistories(sharedHists),
         network(net) {}
 
     const OptionsMap&                                        options;
+    const Tablebases&                                        tablebases;
     ThreadPool&                                              threads;
     TranspositionTable&                                      tt;
     std::map<NumaIndex, SharedHistories>&                    sharedHistories;
@@ -395,6 +398,7 @@ class Worker {
     Tablebases::Config tbConfig;
 
     const OptionsMap&                                        options;
+    const Tablebases&                                        tablebases;
     ThreadPool&                                              threads;
     TranspositionTable&                                      tt;
     const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;

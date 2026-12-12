@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cassert>
 #include <filesystem>
+#include <iomanip>
 #include <iosfwd>
 #include <memory>
 #include <ostream>
@@ -119,9 +120,11 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add("UCI_ShowWDL", Option(false));
 
     options.add(  //
-      "SyzygyPath", Option("", [](const Option& o) {
-          Tablebases::init(o);
-          return std::nullopt;
+      "SyzygyPath", Option("", [this](const Option& o) {
+          wait_for_search_finished();
+          auto files = tablebases.init(o);
+          return "Found " + std::to_string(files.wdl) + " WDL and " + std::to_string(files.dtz)
+               + " DTZ tablebase files (up to " + std::to_string(files.cardinality) + "-man).";
       }));
 
     options.add("SyzygyProbeDepth", Option(1, 1, 100));
@@ -162,8 +165,7 @@ void Engine::search_clear() {
     tt.clear(threads);
     threads.clear();
 
-    // TODO: does not work with multiple instances
-    Tablebases::init(options["SyzygyPath"]);  // Free mapped files
+    tablebases.init(options["SyzygyPath"]);  // Free mapped files
 }
 
 void Engine::set_on_update_no_moves(std::function<void(const Engine::InfoShort&)>&& f) {
@@ -235,8 +237,8 @@ bool Engine::set_numa_config_from_option(const std::string& o) {
 
 void Engine::resize_threads() {
     threads.wait_for_search_finished();
-    threads.set(numaContext.get_numa_config(), {options, threads, tt, sharedHists, network},
-                updateContext);
+    threads.set(numaContext.get_numa_config(),
+                {options, tablebases, threads, tt, sharedHists, network}, updateContext);
 
     // Reallocate the hash with the new threadpool size
     set_tt_size(options["Hash"]);
@@ -318,6 +320,16 @@ std::optional<PositionSetError> Engine::flip() { return pos.flip(); }
 std::string Engine::visualize() const {
     std::stringstream ss;
     ss << pos;
+    if (pos.count<ALL_PIECES>() <= tablebases.inventory().cardinality
+        && !pos.can_castle(ANY_CASTLING))
+    {
+        auto p = std::make_unique<Position>();
+        p->set(pos.fen(), pos.is_chess960());
+        auto wdl = tablebases.probe_wdl(*p);
+        auto dtz = tablebases.probe_dtz(*p);
+        ss << "\nTablebases WDL: " << std::setw(4) << wdl.score << " (" << wdl.status << ")"
+           << "\nTablebases DTZ: " << std::setw(4) << dtz.score << " (" << dtz.status << ")";
+    }
     return ss.str();
 }
 

@@ -16,70 +16,73 @@
   along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#ifndef TBPROBE_H
-#define TBPROBE_H
+#ifndef TBPROBE_H_INCLUDED
+#define TBPROBE_H_INCLUDED
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
-
 namespace Stockfish {
-class Position;
 class OptionsMap;
-
-using Depth = int;
-
+class Position;
 namespace Search {
 struct RootMove;
-using RootMoves = std::vector<RootMove>;
-}
 }
 
-namespace Stockfish::Tablebases {
+class Tablebases {
+   public:
+    // Only FAIL invalidates the score. DTZ recovery can leave CHANGE_STM
+    // or the last child's status even when it found a valid distance.
+    enum Status {
+        CHANGE_STM = -1,
+        FAIL,
+        OK,
+        ZEROING_BEST_MOVE
+    };
+    struct Result {
+        int           score     = 0;
+        Status        status    = FAIL;
+        bool          fileError = false;  // A registered file could not be mapped or decoded.
+        static Result invalid_file() { return {0, FAIL, true}; }
+        explicit      operator bool() const { return status != FAIL; }
+    };
+    struct Config {
+        bool rootInTB    = false;
+        bool useRule50   = false;
+        int  probeDepth  = 0;
+        int  cardinality = 0;
+    };
+    struct Inventory {
+        int wdl = 0, dtz = 0, cardinality = 0;
+    };
 
-struct Config {
-    int   cardinality = 0;
-    bool  rootInTB    = false;
-    bool  useRule50   = false;
-    Depth probeDepth  = 0;
+    Tablebases();
+    ~Tablebases();
+
+    // Reinitialize only while all users of this instance are idle.
+    Inventory init(const std::string& path);
+    Inventory inventory() const { return files; }
+    // Scores are relative to the mover with a fresh fifty-move clock.
+    // WDL is ±2 for a win/loss, ±1 for a cursed win/blessed loss (drawn
+    // under the fifty-move rule), and zero for a draw.
+    Result    probe_wdl(Position&) const;
+    // Signed plies to a capture, pawn move or mate. Cursed wins and blessed
+    // losses add 100 to the magnitude. A mated side also returns -1.
+    Result    probe_dtz(Position&) const;
+    Config    rank_root_moves(const OptionsMap&,
+                              Position&,
+                              std::vector<Search::RootMove>&,
+                              bool                         exact     = false,
+                              const std::function<bool()>& cancelled = {}) const;
+
+   private:
+    struct Catalog;
+    std::unique_ptr<Catalog> catalog;
+    Inventory                files;
+    Result                   distance(Position&, bool allowRecovery) const;
+    Result                   correct(Position&, bool includePawns) const;
 };
-
-enum WDLScore {
-    WDLLoss        = -2,  // Loss
-    WDLBlessedLoss = -1,  // Loss, but draw under 50-move rule
-    WDLDraw        = 0,   // Draw
-    WDLCursedWin   = 1,   // Win, but draw under 50-move rule
-    WDLWin         = 2,   // Win
-};
-
-// Possible states after a probing operation
-enum ProbeState {
-    FAIL              = 0,   // Probe failed (missing file table)
-    OK                = 1,   // Probe successful
-    CHANGE_STM        = -1,  // DTZ should check the other side
-    ZEROING_BEST_MOVE = 2    // Best move zeroes DTZ (capture or pawn move)
-};
-
-extern int MaxCardinality;
-
-
-void     init(const std::string& paths);
-WDLScore probe_wdl(Position& pos, ProbeState* result);
-int      probe_dtz(Position& pos, ProbeState* result);
-bool     root_probe(Position&                    pos,
-                    Search::RootMoves&           rootMoves,
-                    bool                         rule50,
-                    bool                         rankDTZ,
-                    const std::function<bool()>& time_abort);
-bool     root_probe_wdl(Position& pos, Search::RootMoves& rootMoves, bool rule50);
-Config   rank_root_moves(
-    const OptionsMap&            options,
-    Position&                    pos,
-    Search::RootMoves&           rootMoves,
-    bool                         rankDTZ    = false,
-    const std::function<bool()>& time_abort = []() { return false; });
-
-}  // namespace Stockfish::Tablebases
-
+}
 #endif

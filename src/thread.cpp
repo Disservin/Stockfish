@@ -314,7 +314,7 @@ void ThreadPool::start_thinking(const OptionsMap&  options,
         for (const auto& m : MoveList<ALL>(pos))
             rootMoves.emplace_back(m);
 
-    Tablebases::Config tbConfig = Tablebases::rank_root_moves(options, pos, rootMoves);
+    auto tbConfig = main_thread()->worker->tablebases.rank_root_moves(options, pos, rootMoves);
 
     for (auto&& th : threads)
     {
