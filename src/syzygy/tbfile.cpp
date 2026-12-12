@@ -53,7 +53,7 @@ struct Mapping {
         size = usize(length);
     #ifdef _WIN32
         HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                  OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (file == INVALID_HANDLE_VALUE)
             return false;
         HANDLE view = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
@@ -63,13 +63,18 @@ struct Mapping {
         bytes = static_cast<const u8*>(MapViewOfFile(view, FILE_MAP_READ, 0, 0, size));
         CloseHandle(view);
     #else
-        int fd = ::open(path.c_str(), O_RDONLY);
+        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0)
             return false;
         void* view = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
         close(fd);
-        if (view != MAP_FAILED)
-            bytes = static_cast<const u8*>(view);
+        if (view == MAP_FAILED)
+            return false;
+        #ifdef MADV_RANDOM
+        // Unrelated probes rarely use adjacent blocks of a large table.
+        madvise(view, size, MADV_RANDOM);
+        #endif
+        bytes = static_cast<const u8*>(view);
     #endif
         return bytes != nullptr;
     }
