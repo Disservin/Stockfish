@@ -372,6 +372,8 @@ struct Symbol {
 struct Code {
     unsigned length, first;
     u64      base;
+
+    u64 symbol(u64 window) const { return first + ((window - base) >> (64 - length)); }
 };
 struct DistanceMap {
     unsigned  count;
@@ -389,6 +391,44 @@ struct Record {
     std::vector<Code>   codes;
     DistanceMap         maps[4]{};
     const u8 *          sparse = nullptr, *lengths = nullptr, *payload = nullptr;
+
+    // At most ten one-bit codes, each representing up to 256 positions.
+    static constexpr unsigned PrefixBits = 10;
+    struct Skip {
+        u16 positions: 12;
+        u16 bits: 4;
+    };
+    std::vector<Skip> skips;
+
+    const Code& code_for(u64 window) const {
+        const Code* code = codes.data();
+        while (window < code->base)
+            ++code;  // The longest code has base zero.
+        return *code;
+    }
+
+    // Count complete symbols in a short prefix. When the target lies beyond
+    // their expansions we can consume them together without walking the tree.
+    void build_skips() {
+        skips.resize(1 << PrefixBits);
+        for (usize i = 0; i < skips.size(); ++i)
+        {
+            u64   window = u64(i) << (64 - PrefixBits);
+            Skip& skip   = skips[i];
+            while (skip.bits < PrefixBits)
+            {
+                const Code& code = code_for(window);
+                if (skip.bits + code.length > PrefixBits)
+                    break;
+                u64 id = code.symbol(window);
+                if (id >= symbols.size())
+                    break;
+                skip.positions += symbols[id].size;
+                skip.bits += code.length;
+                window <<= code.length;
+            }
+        }
+    }
 
     // Negative size marks the active path, so a back edge rejects the dictionary.
     bool expand(unsigned id, int depth = 0) {
@@ -462,6 +502,7 @@ struct Record {
         for (unsigned i = 0; i < count; ++i)
             if (!expand(i))
                 return false;
+        build_skips();
         return in.valid;
     }
 
@@ -520,6 +561,15 @@ struct Record {
                 p += 4;
             }
 
+            const Skip skip = skips[bits >> (64 - PrefixBits)];
+            if (skip.bits && skip.bits <= available && offset >= skip.positions)
+            {
+                bits <<= skip.bits;
+                available -= skip.bits;
+                offset -= skip.positions;
+                continue;
+            }
+
             u64 window = bits;
             if (available < longest && p < end)
             {
@@ -535,23 +585,21 @@ struct Record {
                 if (available < longest && p < end)
                     window |= *p >> (available - 56);
             }
-            const Code* code = codes.data();
-            while (window < code->base)
-                ++code;  // The longest code has base zero.
-            u64 id = code->first + ((window - code->base) >> (64 - code->length));
+            const Code& code = code_for(window);
+            u64         id   = code.symbol(window);
             if (id >= symbols.size())
                 return -1;
-            if (code->length > available)
+            if (code.length > available)
             {
                 if (p == end)
                     return -1;
-                available = available + 8 - code->length;
+                available = available + 8 - code.length;
                 bits      = u64(*p++) << (64 - available);
             }
             else
             {
-                bits <<= code->length;
-                available -= code->length;
+                bits <<= code.length;
+                available -= code.length;
             }
             if (offset >= symbols[id].size)
             {
