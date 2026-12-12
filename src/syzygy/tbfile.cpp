@@ -480,8 +480,6 @@ struct Record {
     int decode(u64 index) const {
         if (index >= placement.positions)
             return -1;
-        if (flags & 128)
-            return constant;
         // Entry k points to position k * span + span / 2. Starting at the
         // midpoint bounds the walk in either direction. The final midpoint
         // can land in padding, which has lengths but no compressed data.
@@ -680,7 +678,10 @@ Tablebases::Result File::read(
     if (outcome && (!symmetric || leader >= 0) && int(r.flags & 1) != turn)
         return {0, Tablebases::CHANGE_STM};
 
-    int value = r.decode(r.placement.index(pos, reverse, leader));
+    // A constant still belongs to a particular section and turn, and its
+    // literal may need the same DTZ mapping as a compressed value.
+    int value =
+      (r.flags & 128) ? int(r.constant) : r.decode(r.placement.index(pos, reverse, leader));
     if (value < 0)
         return Tablebases::Result::invalid_file();
     if (!outcome)
