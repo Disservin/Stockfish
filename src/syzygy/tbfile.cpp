@@ -95,6 +95,11 @@ unsigned little(const u8* p, int width) {
     return v;
 }
 
+// The compressed stream is big-endian and may be unaligned.
+u32 read_be32(const u8* p) {
+    return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3];
+}
+
 // All arrays are slices of the mapping. Check the product before advancing.
 struct Cursor {
     const Mapping& file;
@@ -331,8 +336,8 @@ struct Placement {
 // let us skip whole runs without reconstructing the original stream.
 // https://web.archive.org/web/20201106232444/http://www.larsson.dogma.net/dcc99.pdf
 struct Symbol {
-    unsigned left, right;
-    int      size = 0;
+    u16 left, right;
+    i16 size = 0;
 };
 struct Code {
     unsigned length, first;
@@ -348,7 +353,7 @@ struct DistanceMap {
 // of one-bit codes can represent up to 32 × 8 × 256 = 65536 positions.
 struct Record {
     Placement           placement;
-    unsigned            flags = 0, constant = 0;
+    unsigned            flags = 0, constant = 0, spanBits = 0;
     u64                 blockBytes = 0, span = 1, blocks = 0, lengthCount = 0;
     std::vector<Symbol> symbols;
     std::vector<Code>   codes;
@@ -388,6 +393,7 @@ struct Record {
         if (!blocks || b >= 64 || s >= 64 || !lo || lo > hi || hi >= 64)
             return false;
         blockBytes = u64(1) << b;
+        spanBits   = s;
         span       = u64(1) << s;
         for (unsigned l = lo; l <= hi; ++l)
             codes.push_back({l, in.get(2), 0});
@@ -416,10 +422,11 @@ struct Record {
         unsigned count = in.get(2);
         if (!count || count > 4096)
             return false;
+        symbols.reserve(count);
         for (unsigned i = 0; i < count; ++i)
         {
             unsigned pair = in.get(3);
-            symbols.push_back({pair & 4095, pair >> 12});
+            symbols.push_back({u16(pair & 4095), u16(pair >> 12)});
         }
         in.align(2);
         for (unsigned i = 0; i < count; ++i)
@@ -448,9 +455,9 @@ struct Record {
         // Entry k points to position k * span + span / 2. Starting at the
         // midpoint bounds the walk in either direction. The final midpoint
         // can land in padding, which has lengths but no compressed data.
-        auto entry  = sparse + 6 * (index / span);
+        auto entry  = sparse + 6 * (index >> spanBits);
         u64  block  = little(entry, 4);
-        i64  offset = i64(index % span) - i64(span / 2) + little(entry + 4, 2);
+        i64  offset = i64(index & (span - 1)) - i64(span / 2) + little(entry + 4, 2);
         auto count  = [&] { return little(lengths + 2 * block, 2) + 1; };
         if (block >= lengthCount)
             return -1;
@@ -470,23 +477,36 @@ struct Record {
         if (block >= blocks)
             return -1;
 
-        const u8* p         = payload + block * blockBytes;
-        const u8* end       = p + blockBytes;
-        u64       bits      = 0;
-        unsigned  available = 0;
+        const u8*      p         = payload + block * blockBytes;
+        const u8*      end       = p + blockBytes;
+        u64            bits      = 0;
+        unsigned       available = 0;
+        const unsigned longest   = codes.back().length;
         for (;;)
         {
-            // Keep the next code left aligned and never borrow bits from a neighbor.
-            while (available <= 56 && p < end)
+            // Append a whole word when it fits. Never read into the next block.
+            if (available <= 32 && end - p >= 4)
             {
-                bits |= u64(*p++) << (56 - available);
-                available += 8;
+                bits |= u64(read_be32(p)) << (32 - available);
+                available += 32;
+                p += 4;
             }
-            // A 58..63-bit code can straddle nine bytes. Peek at the extra
-            // byte and consume it only if the selected code actually needs it.
+
             u64 window = bits;
-            if (available < codes.back().length && p < end)
-                window |= *p >> (available - 56);
+            if (available < longest && p < end)
+            {
+                // Short blocks and codes longer than 32 bits need a partial refill.
+                while (available <= 56 && p < end)
+                {
+                    bits |= u64(*p++) << (56 - available);
+                    available += 8;
+                }
+                window = bits;
+                // A 58..63-bit code can straddle nine bytes. Peek at the last
+                // byte and consume it only if the selected code needs it.
+                if (available < longest && p < end)
+                    window |= *p >> (available - 56);
+            }
             const Code* code = codes.data();
             while (window < code->base)
                 ++code;  // The longest code has base zero.
