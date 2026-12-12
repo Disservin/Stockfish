@@ -558,6 +558,29 @@ class TestSyzygy(metaclass=OrderedClassMembers):
             "info string Found 35 WDL and 35 DTZ tablebase files (up to 4-man)."
         )
 
+    def check_probes(self, fen, wdl, dtz):
+        self.stockfish.send_command(f"position fen {fen} 0 1")
+        self.stockfish.send_command("d")
+        for name, (score, status) in (("WDL", wdl), ("DTZ", dtz)):
+            self.stockfish.expect_for_line_matching(
+                f"Tablebases {name}:*", f"Tablebases {name}: {score:4} ({status})"
+            )
+
+    def test_syzygy_spec_examples(self):
+        for fen, wdl, dtz in [
+            ("7k/8/8/8/8/8/2Q5/K7 b - -", (-2, 1), (-16, 1)),
+            ("7k/8/8/8/8/8/2Q5/K7 w - -", (2, 1), (13, 1)),
+            ("7k/6Q1/6K1/8/8/8/8/8 b - -", (-2, 1), (-1, -1)),
+            ("7k/5Q2/6K1/8/8/8/8/8 b - -", (0, 1), (0, 1)),
+            ("7k/8/8/8/8/8/P7/K7 w - -", (2, 1), (1, 2)),
+            ("7k/8/8/8/8/8/2BB4/K7 w - -", (2, 1), (20, 1)),
+            ("7k/8/8/3pP3/8/8/8/K7 w - d6", (2, 2), (1, 2)),
+            ("7k/8/8/3pP3/8/8/8/K7 w - -", (0, 1), (0, 1)),
+            ("8/P6k/8/8/8/8/8/K7 w - -", (2, 1), (1, 2)),
+            ("7k/8/8/8/8/8/1q6/K7 w - -", (0, 2), (0, 2)),
+        ]:
+            self.check_probes(fen, wdl, dtz)
+
     def test_syzygy_bench(self):
         self.stockfish.send_command("bench 128 1 8 default depth")
         self.stockfish.expect("Nodes searched  :*")
@@ -681,6 +704,49 @@ class TestSyzygy(metaclass=OrderedClassMembers):
 
         self.stockfish.expect("bestmove *")
         self.stockfish.send_command("setoption name Syzygy50MoveRule value true")
+
+    def test_syzygy_partial_and_invalid_tables(self):
+        # The test suite runs in a temporary working directory.
+        source = PATH / "syzygy"
+        local = pathlib.Path.cwd()
+        fen = "7k/8/8/8/8/8/2Q5/K7 w - -"
+        (local / "KQvK.rtbw").write_bytes((source / "KQvK.rtbw").read_bytes())
+        self.stockfish.setoption("SyzygyPath", str(local))
+        self.check_probes(fen, (2, 1), (0, 0))
+        self.check_probes("7k/8/8/8/8/8/8/K7 b - -", (0, 1), (0, 1))
+
+        # KQvK DTZ with a constant literal outside an empty win map, a
+        # self-referencing symbol, and a real table missing its final block.
+        header = bytes.fromhex("d7 66 0c a5 01 00 0e 06 05 00")
+        cyclic = bytes.fromhex("00 09 0f 00 01000000 01 01 0000 0100 000000 00")
+        for i, contents in enumerate([
+            (header + bytes.fromhex("82 01 00 00 00 00")),
+            (header + cyclic).ljust(80, b"\0"),
+            (source / "KQvK.rtbz").read_bytes()[:-512],
+        ]):
+            directory = local / str(i)
+            directory.mkdir()
+            (directory / "KQvK.rtbz").write_bytes(contents)
+            paths = os.pathsep.join(map(str, (local, directory, source)))
+            self.stockfish.setoption("SyzygyPath", paths)
+            self.check_probes(fen, (2, 1), (0, 0))
+
+        # Wide map with one win entry. The unit is full moves.
+        wide = header + bytes.fromhex("92 00 0100 0600 0000 0000 0000")
+        (local / "KQvK.rtbz").write_bytes(wide.ljust(80, b"\0"))
+        self.stockfish.setoption("SyzygyPath", str(local))
+        self.check_probes(fen, (2, 1), (13, 1))
+
+        # WDL needs no quiet promotion search, but DTZ needs its child tables.
+        pawns = local / "pawns"
+        pawns.mkdir()
+        (pawns / "KPvK.rtbw").write_bytes((source / "KPvK.rtbw").read_bytes())
+        self.stockfish.setoption("SyzygyPath", str(pawns))
+        self.check_probes("8/P6k/8/8/8/8/8/K7 w - -", (2, 1), (0, 0))
+
+        self.stockfish.setoption("SyzygyPath", str(source))
+        self.check_probes(fen, (2, 1), (13, 1))
+
 
 class TestCastlingRightsSanitization(metaclass=OrderedClassMembers):
     def beforeAll(self):
