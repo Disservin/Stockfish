@@ -44,6 +44,19 @@ int  sign(int d) { return (d > 0) - (d < 0); }
 int  zeroing(int w) { return sign(w) * (std::abs(w) == 1 ? 101 : 1); }
 bool mate(const Position& pos) { return pos.checkers() && !MoveList<ALL>(pos).size(); }
 
+// A pinned attacker can give a false positive, so use this only to rule
+// out captures. En passant is the one capture with an empty target.
+bool may_capture(const Position& pos) {
+    if (pos.ep_square() != SQ_NONE)
+        return true;
+
+    Color us = pos.side_to_move();
+    for (Bitboard targets = pos.pieces(~us) & ~pos.pieces(KING); targets;)
+        if (pos.attackers_to(pop_lsb(targets)) & pos.pieces(us))
+            return true;
+    return false;
+}
+
 constexpr int MaxRank = 262144, HalfRank = MaxRank / 2;
 
 // DTZ can round down by one ply. Prefer a total of 99 or less over 100
@@ -176,6 +189,9 @@ Tablebases::Inventory Tablebases::init(const std::string& path) {
 // Recover these options (including en passant) before trusting the file.
 // DTZ also needs quiet pawn moves, but only on the first ply.
 Tablebases::Result Tablebases::correct(Position& pos, bool includePawns) const {
+    if (!(includePawns && pos.pieces(pos.side_to_move(), PAWN)) && !may_capture(pos))
+        return catalog->read(pos);
+
     MoveList<ALL> legal(pos);
     int           best     = -2;
     usize         searched = 0;
