@@ -19,6 +19,7 @@
 #include "tbprobe.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -47,7 +48,6 @@
 #include "../search.h"
 #include "../types.h"
 #include "../ucioption.h"
-#include "../zobrist.h"
 
 #ifndef _WIN32
     #include <fcntl.h>
@@ -501,101 +501,47 @@ class TBTables {
         }
     };
 
-    static constexpr int Size     = 1 << 12;  // 4K table, indexed by key's 12 lsb
-    static constexpr int Overflow = 1;  // Number of elements allowed to map to the last bucket
+    static constexpr u32 BucketCount = 1 << 12;
 
-    static constexpr auto MaxMaterialKeys = [] {
-        constexpr int Types = COLOR_NB * (KING - PAWN);
-        usize         comb  = 1;
-        for (int i = 1; i <= TBPIECES - 2; ++i)
-            comb = comb * (Types + TBPIECES - 2 - i + 1) / i;
-        return comb - 1;
-    }();
-    static_assert(MaxMaterialKeys < Size, "Syzygy index must have at least one empty bucket");
-
-    Entry hashTable[Size + Overflow];
+    // Bucket i occupies entries[bucketOffsets[i]..bucketOffsets[i + 1]).
+    std::array<usize, BucketCount + 1> bucketOffsets{};
+    std::vector<Entry>                entries;
 
     std::deque<TBTable<WDL>> wdlTable;
     std::deque<TBTable<DTZ>> dtzTable;
     usize                    foundDTZFiles = 0;
     usize                    foundWDLFiles = 0;
 
-    static constexpr u32 home_bucket(Key key) { return u32(key >> 1) & (Size - 1); }
-
-    static constexpr bool material_keys_fit() {
-        u32           buckets[Size]{};
-        constexpr Key Kings = Zobrist::material(W_KING, 0) ^ Zobrist::material(B_KING, 0);
-
-        auto count_keys = [&](auto&& self, Key key, int remaining, int type, int count) -> void {
-            if (remaining < TBPIECES - 2)
-                ++buckets[home_bucket(key)];
-            if (remaining == 0)
-                return;
-
-            constexpr int TypesPerColor = KING - PAWN;
-            for (int next = type; next < COLOR_NB * TypesPerColor; ++next)
-            {
-                Color c        = Color(next / TypesPerColor);
-                Piece piece    = make_piece(c, PieceType(PAWN + next % TypesPerColor));
-                int   previous = next == type ? count : 0;
-                self(self, key ^ Zobrist::material(piece, previous), remaining - 1, next,
-                     previous + 1);
-            }
-        };
-        count_keys(count_keys, Kings, TBPIECES - 2, 0, 0);
-
-        u32 carry = 0;
-        for (u32 count : buckets)
-        {
-            carry += count;
-            if (carry != 0)
-                --carry;
-        }
-        return carry == 0;
-    }
-
-    void insert(Key key, TBTable<WDL>* wdl, TBTable<DTZ>* dtz) {
-        static_assert(material_keys_fit(), "Syzygy material keys overflow the forward scan");
-
-        u32   homeBucket = home_bucket(key);
-        Entry entry{key, wdl, dtz};
-
-        // Ensure last element is empty to avoid overflow when looking up
-        for (u32 bucket = homeBucket; bucket < Size + Overflow - 1; ++bucket)
-        {
-            Key otherKey = hashTable[bucket].key;
-            if (otherKey == key || !hashTable[bucket].get<WDL>())
-            {
-                hashTable[bucket] = entry;
-                return;
-            }
-
-            // Robin Hood hashing: If we've probed for longer than this element,
-            // insert here and search for a new spot for the other element instead.
-            u32 otherHomeBucket = home_bucket(otherKey);
-            if (otherHomeBucket > homeBucket)
-            {
-                std::swap(entry, hashTable[bucket]);
-                key        = otherKey;
-                homeBucket = otherHomeBucket;
-            }
-        }
-        std::cerr << "TB hash table size too low!" << std::endl;
-        exit(EXIT_FAILURE);
-    }
+    static constexpr u32 bucket_for(Key key) { return u32(key >> 1) & (BucketCount - 1); }
 
    public:
-    template<TBType Type>
-    TBTable<Type>* get(Key key) {
-        for (const Entry* entry = &hashTable[home_bucket(key)];; ++entry)
+    void build_index() {
+        // Keep registration order within each bucket so the last matching entry wins.
+        std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+            return bucket_for(a.key) < bucket_for(b.key);
+        });
+
+        usize end = 0;
+        for (u32 bucket = 0; bucket < BucketCount; ++bucket)
         {
-            if (entry->key == key || !entry->get<Type>())
-                return entry->get<Type>();
+            while (end < entries.size() && bucket_for(entries[end].key) == bucket)
+                ++end;
+            bucketOffsets[bucket + 1] = end;
         }
+    }
+
+    template<TBType Type>
+    TBTable<Type>* get(Key key) const {
+        u32 bucket = bucket_for(key);
+        for (usize i = bucketOffsets[bucket + 1]; i > bucketOffsets[bucket]; --i)
+            if (const Entry& entry = entries[i - 1]; entry.key == key)
+                return entry.get<Type>();
+        return nullptr;
     }
 
     void clear() {
-        memset(hashTable, 0, sizeof(hashTable));
+        bucketOffsets.fill(0);
+        entries.clear();
         wdlTable.clear();
         dtzTable.clear();
         foundDTZFiles = 0;
@@ -613,7 +559,7 @@ class TBTables {
 TBTables TBTables;
 
 // If the corresponding file exists two new objects TBTable<WDL> and TBTable<DTZ>
-// are created and added to the lists and hash table. Called at init time.
+// are created and registered in the index. Called at init time.
 void TBTables::add(const std::vector<PieceType>& pieces) {
 
     std::string code;
@@ -642,9 +588,12 @@ void TBTables::add(const std::vector<PieceType>& pieces) {
     wdlTable.emplace_back(code);
     dtzTable.emplace_back(wdlTable.back());
 
-    // Insert into the hash keys for both colors: KRvK with KR white and black
-    insert(wdlTable.back().key, &wdlTable.back(), &dtzTable.back());
-    insert(wdlTable.back().key2, &wdlTable.back(), &dtzTable.back());
+    // Register keys for both colors: KRvK with KR white and black.
+    auto& wdl = wdlTable.back();
+    auto& dtz = dtzTable.back();
+    entries.push_back({wdl.key, &wdl, &dtz});
+    if (wdl.key2 != wdl.key)
+        entries.push_back({wdl.key2, &wdl, &dtz});
 }
 
 // TB tables are compressed with canonical Huffman code. The compressed data is divided into
@@ -1723,6 +1672,7 @@ void Tablebases::init(const std::string& paths) {
         }
     }
 
+    TBTables.build_index();
     TBTables.info();
 }
 
