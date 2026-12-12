@@ -163,29 +163,49 @@ constexpr auto combinations() {
 constexpr auto Choose = combinations();
 constexpr auto Pair   = king_pairs();
 
-u64 pawn_offset(int file, int rank, int count) {
-    u64 sum = 0;
-    for (int r = 1; r < rank; ++r)
-        sum += Choose[pawn_number(8 * r + file)][count - 1];
-    return sum;
-}
+// Rank 8 is the sentinel for the total number of placements in each section.
+constexpr auto PawnOffset = [] {
+    std::array<std::array<u32, 64>, 6> offsets{};
+    for (int k = 1; k <= 5; ++k)
+        for (int file = 0; file < 4; ++file)
+            for (int s = 8 + file; s < 56; s += 8)
+                offsets[k][s + 8] = offsets[k][s] + u32(Choose[pawn_number(s)][k - 1]);
+    return offsets;
+}();
 
-int triangle(int s) { return y(s) * (15 - y(s)) / 2 + x(s) - y(s) - 1; }
+struct Geometry {
+    u8 anchor, triangle, transpose, reflection, pawn;
+};
+
+constexpr auto Squares = [] {
+    std::array<Geometry, 64> table{};
+    int                      triangle = 0;
+    for (int s = 0; s < 64; ++s)
+    {
+        if (x(s) > y(s))
+            table[s].triangle = u8(triangle++);
+        table[s].transpose  = u8(8 * x(s) + y(s));
+        table[s].reflection = u8((x(s) >= 4 ? 7 : 0) | (y(s) >= 4 ? 56 : 0));
+        if (y(s) > 0 && y(s) < 7)
+            table[s].pawn = u8(pawn_number(s));
+    }
+    for (int i = 0; i < 10; ++i)
+        table[anchors[i]].anchor = u8(i);
+    return table;
+}();
+
 // The first square off the diagonal fixes the reflection. The four ranges
 // have 6×63×62, 4×28×62, 4×7×28 and 4×7×6 entries respectively.
 // Unlike the king-pair index, these ranges include adjacent kings.
 int triple(int a, int b, int c) {
     int u = a < b, v = (a < c) + (b < c);
     if (x(a) != y(a))
-    {
-        int ordinal = int(std::find(anchors, anchors + 6, a) - anchors);
-        return (63 * ordinal + b - u) * 62 + c - v;
-    }
+        return (63 * Squares[a].anchor + b - u) * 62 + c - v;
     if (x(b) != y(b))
-        return (378 + 28 * y(a) + triangle(b)) * 62 + c - v;
+        return (378 + 28 * y(a) + Squares[b].triangle) * 62 + c - v;
     int ab = 7 * y(a) + y(b) - u;
     if (x(c) != y(c))
-        return 30380 + ab * 28 + triangle(c);
+        return 30380 + ab * 28 + Squares[c].triangle;
     return 31164 + ab * 6 + y(c) - v;
 }
 
@@ -236,7 +256,7 @@ struct Placement {
                     return p == pieces[i];
                 }))
                 return false;
-            u64 radix = i == 0 ? pawn_offset(file, 7, k)
+            u64 radix = i == 0 ? PawnOffset[k][56 + file]
                                : Choose[(opposing && groups.size() == 1 ? 48 : 64) - i][k];
             groups.push_back({i, i + k, radix, 0});
             i += k;
@@ -260,9 +280,17 @@ struct Placement {
 
     u64 index(const Position& pos, bool flip, int leader) const {
         int      squares[7];
-        int      n    = groups.back().end;
-        Bitboard used = 0;
-        for (int i = 0; i < n; ++i)
+        int      n        = groups.back().end;
+        int      k        = groups.front().end;
+        int      rankMask = flip ? 56 : 0;
+        Bitboard used     = 0;
+        // The section lookup already located the leading pawn.
+        if (leader >= 0)
+        {
+            squares[0] = leader;
+            used       = square_bb(Square(leader ^ rankMask));
+        }
+        for (int i = leader >= 0 ? 1 : 0; i < n; ++i)
         {
             Piece    pc        = flip ? ~pieces[i] : pieces[i];
             Bitboard available = pos.pieces(color_of(pc), type_of(pc)) & ~used;
@@ -270,28 +298,27 @@ struct Placement {
                 return positions;
             Square sq = lsb(available);
             used |= square_bb(sq);
-            squares[i] = int(sq) ^ (flip ? 56 : 0);
+            squares[i] = int(sq) ^ rankMask;
         }
-        int k = groups.front().end;
+        int mask = Squares[squares[0]].reflection;
         if (leader >= 0)
-            std::iter_swap(squares, std::find(squares, squares + k, leader));
-        int mask = x(squares[0]) >= 4 ? 7 : 0;
-        if (leader < 0 && y(squares[0]) >= 4)
-            mask |= 56;
+            mask &= 7;
         for (int i = 0; i < n; ++i)
             squares[i] ^= mask;
         if (leader < 0)
             for (int i = 0; i < k; ++i)
             {
-                if (x(squares[i]) == y(squares[i]))
+                int s = squares[i];
+                if (s == Squares[s].transpose)
                     continue;
-                if (y(squares[i]) > x(squares[i]))
+                if (s > Squares[s].transpose)
                     for (int j = 0; j < n; ++j)
-                        squares[j] = 8 * x(squares[j]) + y(squares[j]);
+                        squares[j] = Squares[squares[j]].transpose;
                 break;
             }
 
-        u64 index = 0;
+        u64      index    = 0;
+        Bitboard occupied = 0;
         for (const auto& g : groups)
         {
             u64 rank = 0;
@@ -300,29 +327,32 @@ struct Placement {
                               : triple(squares[0], squares[1], squares[2]);
             else
             {
-                int ordinals[7], count = 0;
+                int ordinals[5], count = 0;
                 if (!g.begin)
-                    rank = pawn_offset(x(squares[0]), y(squares[0]), k);
+                    rank = PawnOffset[k][squares[0]];
                 for (int i = std::max(1, g.begin); i < g.end; ++i)
                 {
-                    int s = squares[i];
-                    if (!g.begin)
-                        ordinals[count++] = pawn_number(s);
-                    else
+                    int s       = squares[i];
+                    int ordinal = !g.begin ? Squares[s].pawn
+                                           : s - 8 * (opposing && g.begin == k)
+                                               - popcount(occupied & (square_bb(Square(s)) - 1));
+                    // Insert into the sorted prefix. Most groups contain just one man.
+                    int j = count++;
+                    while (j && ordinals[j - 1] > ordinal)
                     {
-                        int reduced = s - 8 * (opposing && g.begin == k);
-                        for (int j = 0; j < g.begin; ++j)
-                            reduced -= squares[j] < s;
-                        ordinals[count++] = reduced;
+                        ordinals[j] = ordinals[j - 1];
+                        --j;
                     }
+                    ordinals[j] = ordinal;
                 }
                 // Identical pieces are interchangeable. In KRRvK the two rooks
                 // occupy one of C(62, 2) pairs after removing the kings' squares.
                 // For sorted ordinals a < b the pair's rank is C(a, 1) + C(b, 2).
-                std::sort(ordinals, ordinals + count);
                 for (int i = 0; i < count; ++i)
                     rank += Choose[ordinals[i]][i + 1];
             }
+            for (int i = g.begin; i < g.end; ++i)
+                occupied |= square_bb(Square(squares[i]));
             if (rank >= g.radix)
                 return positions;
             index += rank * g.stride;
@@ -639,7 +669,7 @@ Tablebases::Result File::read(
         for (Bitboard pawns = pos.pieces(color, PAWN); pawns;)
         {
             int s = int(pop_lsb(pawns)) ^ (reverse ? 56 : 0);
-            if (leader < 0 || pawn_number(s) > pawn_number(leader))
+            if (leader < 0 || Squares[s].pawn > Squares[leader].pawn)
                 leader = s;
         }
         if (leader < 0)
