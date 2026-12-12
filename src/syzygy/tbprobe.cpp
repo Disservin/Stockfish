@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace Stockfish {
@@ -38,10 +39,14 @@ struct Endgame {
     Syzygy::File     wdl, dtz;
 };
 
-int  sign(int d) { return (d > 0) - (d < 0); }
+// WDL magnitudes: a real win or loss, and a cursed win or blessed loss.
+constexpr int Win = 2, CursedWin = 1;
+constexpr int Rule50Plies = 100;
+
+int sign(int d) { return (d > 0) - (d < 0); }
 // After a capture or pawn move, the child's DTZ measures the next
 // sequence. Its WDL alone tells us how to score the move just played.
-int  zeroing(int w) { return sign(w) * (std::abs(w) == 1 ? 101 : 1); }
+int  zeroing(int w) { return sign(w) * (std::abs(w) == CursedWin ? Rule50Plies + 1 : 1); }
 bool mate(const Position& pos) { return pos.checkers() && !MoveList<ALL>(pos).size(); }
 
 // A pinned attacker can give a false positive, so use this only to rule
@@ -63,17 +68,61 @@ constexpr int MaxRank = 262144, HalfRank = MaxRank / 2;
 // when both are available. A fresh-clock win at DTZ 100 is still safe
 // if each subsequent move keeps the total at most 100.
 int distance_rank(int d, int clock, bool repeated, bool exact) {
-    int a = std::abs(d);
-    if ((d > 0 && a + clock <= 99 && !repeated) || (d < 0 && 2 * a + clock < 100))
+    int  a        = std::abs(d);
+    bool safeWin  = d > 0 && a + clock < Rule50Plies && !repeated;
+    bool safeLoss = d < 0 && 2 * a + clock < Rule50Plies;
+    if (safeWin || safeLoss)
         return sign(d) * (MaxRank - (exact ? a : 0));
     return sign(d) * (HalfRank - a - clock);
 }
 
 Value distance_score(int rank, bool rule) {
     int a = std::abs(rank);
-    return sign(rank)
-         * (a >= (rule ? HalfRank - 100 : 1) ? VALUE_TB
-                                             : PawnValue * std::max(3, a - HalfRank + 200) / 200);
+    // With the fifty-move rule, only results within its horizon are decisive.
+    int decisive = rule ? HalfRank - Rule50Plies : 1;
+    if (a >= decisive)
+        return sign(rank) * VALUE_TB;
+    return sign(rank) * (PawnValue * std::max(3, a - HalfRank + 200) / 200);
+}
+
+// Scores the position after a root move from the opponent's point of view.
+// DTZ scores already include the move just played.
+Tablebases::Result probe_after_move(const Tablebases& tb, Position& pos, bool dtz, bool rule) {
+    const Tablebases::Result draw{0, Tablebases::OK};
+    if (!dtz)
+        return pos.is_draw(1) ? draw : tb.probe_wdl(pos);
+
+    if (!pos.rule50_count())
+    {
+        Tablebases::Result child = tb.probe_wdl(pos);
+        child.score              = zeroing(child.score);
+        return child;
+    }
+
+    bool drawn = rule ? pos.is_draw(1) : pos.is_repetition(1);
+    if (drawn)
+        return draw;
+
+    Tablebases::Result child = tb.probe_dtz(pos);
+    child.score += sign(child.score);
+    // A mated child reports -1. Keep it so the mating move gets DTZ 1.
+    if (child.score == -2 && mate(pos))
+        child.score = -1;
+    return child;
+}
+
+// Generator order: sides sorted by size, then by decreasing strength.
+std::vector<std::string> side_names(const std::string& order) {
+    std::vector<std::string> sides{"K"};
+    for (usize i = 0; i < sides.size(); ++i)
+    {
+        std::string side = sides[i];
+        if (side.size() >= 6)
+            continue;
+        for (usize j = std::max<usize>(1, order.find(side.back())); j < order.size(); ++j)
+            sides.push_back(side + order[j]);
+    }
+    return sides;
 }
 }
 
@@ -83,10 +132,12 @@ struct Tablebases::Catalog {
         Endgame* game;
         bool     reversed;
     };
-    std::array<std::vector<Entry>, 4096>  buckets;
-    std::vector<std::unique_ptr<Endgame>> games;
+    static constexpr int BucketBits = 12;
 
-    static usize bucket(Key key) { return (key >> 1) & 4095; }
+    std::array<std::vector<Entry>, 1 << BucketBits> buckets;
+    std::vector<std::unique_ptr<Endgame>>           games;
+
+    static usize bucket(Key key) { return (key >> 1) & ((1 << BucketBits) - 1); }
 
     void add(Endgame& game, bool reverse) {
         Key key = 0;
@@ -96,22 +147,27 @@ struct Tablebases::Catalog {
         buckets[bucket(key)].push_back({key, &game, reverse});
     }
 
-    Result read(const Position& pos, int outcome = 0) const {
-        if (pos.count<ALL_PIECES>() == 2)
-            return {0, OK};
-        Key         key     = pos.material_key();
+    const Entry* find(Key key) const {
         const auto& entries = buckets[bucket(key)];
         for (auto it = entries.rbegin(); it != entries.rend(); ++it)
             if (it->key == key)
-            {
-                const auto& game = *it->game;
-                // Both colors share one file. With equal material the keys coincide,
-                // so the mover determines which color plays table White.
-                bool        flip = it->reversed || (game.symmetric && pos.side_to_move() == BLACK);
-                return (outcome ? game.dtz : game.wdl)
-                  .read(pos, game.counts, game.symmetric, flip, outcome);
-            }
-        return {};
+                return &*it;
+        return nullptr;
+    }
+
+    Result read(const Position& pos, int outcome = 0) const {
+        if (pos.count<ALL_PIECES>() == 2)
+            return {0, OK};
+        const Entry* entry = find(pos.material_key());
+        if (!entry)
+            return {};
+
+        const Endgame& game = *entry->game;
+        // Both colors share one file. With equal material the keys coincide,
+        // so the mover determines which color plays table White.
+        bool flip = entry->reversed || (game.symmetric && pos.side_to_move() == BLACK);
+        const Syzygy::File& file = outcome ? game.dtz : game.wdl;
+        return file.read(pos, game.counts, game.symmetric, flip, outcome);
     }
 };
 
@@ -141,45 +197,42 @@ Tablebases::Inventory Tablebases::init(const std::string& path) {
         return std::filesystem::path{};
     };
 
-    // Breadth-first generation orders sides by size, then by decreasing strength.
-    // Equal-size pairs use that order to select the canonical color assignment.
-    std::vector<std::string> sides{"K"};
-    const std::string        order = "KQRBNP";
-    for (usize i = 0; i < sides.size(); ++i)
-    {
-        auto side = sides[i];
-        if (side.size() < 6)
-            for (usize j = std::max<usize>(1, order.find(side.back())); j < order.size(); ++j)
-                sides.push_back(side + order[j]);
-    }
+    const std::string order = "KQRBNP";
+    auto              add   = [&](const std::string& a, const std::string& b) {
+        auto name = a + "v" + b;
+        auto wdl = find(name + ".rtbw"), dtz = find(name + ".rtbz");
+        files.dtz += !dtz.empty();
+        if (wdl.empty())
+            return;
+        ++files.wdl;
+        files.cardinality = std::max(files.cardinality, int(a.size() + b.size()));
+
+        auto game       = std::make_unique<Endgame>();
+        game->wdl.path  = std::move(wdl);
+        game->dtz.path  = std::move(dtz);
+        game->symmetric = a == b;
+        for (char ch : a)
+            ++game->counts[make_piece(WHITE, PieceType(KING - order.find(ch)))];
+        for (char ch : b)
+            ++game->counts[make_piece(BLACK, PieceType(KING - order.find(ch)))];
+        catalog->add(*game, false);
+        if (!game->symmetric)
+            catalog->add(*game, true);
+        catalog->games.push_back(std::move(game));
+    };
+
+    // Equal-size pairs use generator order to pick the canonical color assignment.
+    std::vector<std::string> sides = side_names(order);
     for (usize i = 1; i < sides.size(); ++i)
         for (usize j = 0; j < sides.size(); ++j)
         {
             const auto& a = sides[i];
             const auto& b = sides[j];
-            int         n = int(a.size() + b.size());
-            if (n > 7 || b.size() > a.size())
+            if (a.size() + b.size() > 7 || b.size() > a.size())
                 break;
             if (a.size() == b.size() && j < i)
                 continue;
-            auto name = a + "v" + b;
-            auto wdl = find(name + ".rtbw"), dtz = find(name + ".rtbz");
-            files.dtz += !dtz.empty();
-            if (wdl.empty())
-                continue;
-            ++files.wdl;
-            files.cardinality = std::max(files.cardinality, n);
-            auto game         = std::make_unique<Endgame>();
-            game->wdl.path    = std::move(wdl);
-            game->dtz.path    = std::move(dtz);
-            game->symmetric   = a == b;
-            for (Color c : {WHITE, BLACK})
-                for (char ch : c == WHITE ? a : b)
-                    ++game->counts[make_piece(c, PieceType(KING - order.find(ch)))];
-            catalog->add(*game, false);
-            if (!game->symmetric)
-                catalog->add(*game, true);
-            catalog->games.push_back(std::move(game));
+            add(a, b);
         }
     return files;
 }
@@ -189,15 +242,17 @@ Tablebases::Inventory Tablebases::init(const std::string& path) {
 // Recover these options (including en passant) before trusting the file.
 // DTZ also needs quiet pawn moves, but only on the first ply.
 Tablebases::Result Tablebases::correct(Position& pos, bool includePawns) const {
-    if (!(includePawns && pos.pieces(pos.side_to_move(), PAWN)) && !may_capture(pos))
+    bool pawnMoves = includePawns && pos.pieces(pos.side_to_move(), PAWN);
+    if (!pawnMoves && !may_capture(pos))
         return catalog->read(pos);
 
     MoveList<ALL> legal(pos);
-    int           best     = -2;
+    int           best     = -Win;
     usize         searched = 0;
     for (Move m : legal)
     {
-        if (!pos.capture(m) && !(includePawns && type_of(pos.moved_piece(m)) == PAWN))
+        bool pawnMove = includePawns && type_of(pos.moved_piece(m)) == PAWN;
+        if (!pos.capture(m) && !pawnMove)
             continue;
         ++searched;
         pos.do_move(m);
@@ -206,7 +261,7 @@ Tablebases::Result Tablebases::correct(Position& pos, bool includePawns) const {
         if (!child)
             return child;
         best = std::max(best, -child.score);
-        if (best == 2)
+        if (best == Win)
             return {best, ZEROING_BEST_MOVE};
     }
     // When every legal move was searched, consulting the file could give
@@ -249,7 +304,8 @@ Tablebases::Result Tablebases::distance(Position& pos, bool allowRecovery) const
     if (!allowRecovery)
         return Result::invalid_file();
 
-    int best = 65535;
+    constexpr int None = std::numeric_limits<int>::max();
+    int           best = None;
     for (Move m : MoveList<ALL>(pos))
     {
         bool reset = pos.capture(m) || type_of(pos.moved_piece(m)) == PAWN;
@@ -258,7 +314,7 @@ Tablebases::Result Tablebases::distance(Position& pos, bool allowRecovery) const
         int    d     = -child.score;
         if (reset)
             d = zeroing(d);
-        else if (d != 1 || !mate(pos))
+        else if (d != 1 || !mate(pos))  // A mating move keeps DTZ 1.
             d += sign(d);
         pos.undo_move(m);
         if (!child)
@@ -268,7 +324,7 @@ Tablebases::Result Tablebases::distance(Position& pos, bool allowRecovery) const
         if (sign(d) == sign(w.score))
             best = std::min(best, d);
     }
-    result.score = best == 65535 ? -1 : best;
+    result.score = best == None ? -1 : best;
     return result;
 }
 
@@ -286,79 +342,69 @@ Tablebases::Config Tablebases::rank_root_moves(const OptionsMap&            opti
         config.cardinality = files.cardinality;
         config.probeDepth  = 0;
     }
-    if (pos.count<ALL_PIECES>() <= config.cardinality && !pos.can_castle(ANY_CASTLING))
-    {
-        int  clock = pos.rule50_count();
-        bool rep = pos.has_repeated(), rule = config.useRule50;
-        // Where DTZ equals distance to mate, break ties in favor of faster mates.
-        exact        = exact || pos.dtz_is_dtm();
-        bool stopped = false;
-        auto rank    = [&](bool dtz) {
-            for (auto& move : moves)
-            {
-                Move m = move.pv[0];
-                pos.do_move(m);
-                Result child{0, OK};
-                if (!dtz)
-                {
-                    if (!pos.is_draw(1))
-                        child = probe_wdl(pos);
-                }
-                else if (!pos.rule50_count())
-                {
-                    child       = probe_wdl(pos);
-                    child.score = zeroing(child.score);
-                }
-                else if (!(rule ? pos.is_draw(1) : pos.is_repetition(1)))
-                {
-                    child = probe_dtz(pos);
-                    child.score += sign(child.score);
-                    if (child.score == -2 && mate(pos))
-                        child.score = -1;
-                }
-                pos.undo_move(m);
-                if (dtz && cancelled)
-                    stopped = cancelled();
-                if (stopped || !child)
-                    return false;
-                int value = -child.score;
-                if (dtz)
-                {
-                    move.tbRank  = distance_rank(value, clock, rep, exact);
-                    move.tbScore = distance_score(move.tbRank, rule);
-                }
-                else
-                {
-                    bool inner   = std::abs(value) == 1;
-                    move.tbRank  = sign(value) * (MaxRank - (inner ? 101 : 0));
-                    move.tbScore = sign(value) * (inner && rule ? 2 : VALUE_TB);
-                }
-            }
-            return true;
-        };
-        // A missing distance requires a fresh WDL pass over every move.
-        // Ranks from the two passes cannot be compared.
-        bool dtz = rank(true);
-        if (dtz || (!stopped && rank(false)))
+
+    auto unranked = [&] {
+        for (auto& move : moves)
+            move.tbRank = 0;
+        return config;
+    };
+    if (pos.count<ALL_PIECES>() > config.cardinality || pos.can_castle(ANY_CASTLING))
+        return unranked();
+
+    int  clock    = pos.rule50_count();
+    bool repeated = pos.has_repeated();
+    bool rule     = config.useRule50;
+    // Where DTZ equals distance to mate, break ties in favor of faster mates.
+    exact = exact || pos.dtz_is_dtm();
+
+    bool stopped = false;
+    auto rank    = [&](bool dtz) {
+        for (auto& move : moves)
         {
-            config.rootInTB = true;
-            std::stable_sort(moves.begin(), moves.end(),
-                             [](const auto& a, const auto& b) { return a.tbRank > b.tbRank; });
-            // Only a winning WDL fallback still needs interior probes to make progress.
-            if (dtz || moves.front().tbScore <= 0)
-                config.cardinality = 0;
-            return config;
+            Move m = move.pv[0];
+            pos.do_move(m);
+            Result child = probe_after_move(*this, pos, dtz, rule);
+            pos.undo_move(m);
+            if (dtz && cancelled)
+                stopped = cancelled();
+            if (stopped || !child)
+                return false;
+
+            int value = -child.score;
+            if (dtz)
+            {
+                move.tbRank  = distance_rank(value, clock, repeated, exact);
+                move.tbScore = distance_score(move.tbRank, rule);
+                continue;
+            }
+            // Cursed wins and blessed losses rank just inside real results.
+            // Under the fifty-move rule they score barely off a draw.
+            bool cursed  = std::abs(value) == CursedWin;
+            move.tbRank  = sign(value) * (MaxRank - (cursed ? Rule50Plies + 1 : 0));
+            move.tbScore = sign(value) * (cursed && rule ? 2 : VALUE_TB);
         }
-    }
-    for (auto& move : moves)
-        move.tbRank = 0;
+        return true;
+    };
+
+    // A missing distance requires a fresh WDL pass over every move.
+    // Ranks from the two passes cannot be compared.
+    bool dtz = rank(true);
+    if (!dtz && (stopped || !rank(false)))
+        return unranked();
+
+    config.rootInTB = true;
+    std::stable_sort(moves.begin(), moves.end(),
+                     [](const auto& a, const auto& b) { return a.tbRank > b.tbRank; });
+    // Only a winning WDL fallback still needs interior probes to make progress.
+    if (dtz || moves.front().tbScore <= 0)
+        config.cardinality = 0;
     return config;
 }
 
 Tablebases::Tablebases() :
-    catalog(std::make_unique<Catalog>()) { }
+    catalog(std::make_unique<Catalog>()) {}
 #else
-struct Tablebases::Catalog { };
+struct Tablebases::Catalog {};
 Tablebases::Tablebases() = default;
 Tablebases::Inventory Tablebases::init(const std::string&) { return {}; }
 Tablebases::Result    Tablebases::probe_wdl(Position&) const { return {}; }

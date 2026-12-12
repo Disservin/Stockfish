@@ -67,15 +67,15 @@ class Tablebases {
     // Scores are relative to the mover with a fresh fifty-move clock.
     // WDL is ±2 for a win/loss, ±1 for a cursed win/blessed loss (drawn
     // under the fifty-move rule), and zero for a draw.
-    Result    probe_wdl(Position&) const;
+    Result probe_wdl(Position&) const;
     // Signed plies to a capture, pawn move or mate. Cursed wins and blessed
     // losses add 100 to the magnitude. A mated side also returns -1.
-    Result    probe_dtz(Position&) const;
-    Config    rank_root_moves(const OptionsMap&,
-                              Position&,
-                              std::vector<Search::RootMove>&,
-                              bool                         exact     = false,
-                              const std::function<bool()>& cancelled = {}) const;
+    Result probe_dtz(Position&) const;
+    Config rank_root_moves(const OptionsMap&,
+                           Position&,
+                           std::vector<Search::RootMove>&,
+                           bool                         exact     = false,
+                           const std::function<bool()>& cancelled = {}) const;
 
    private:
     struct Catalog;

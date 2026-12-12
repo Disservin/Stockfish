@@ -37,6 +37,41 @@
 
 namespace Stockfish::Syzygy {
 namespace {
+
+constexpr u32 WdlMagic = 0x5d23e871;
+constexpr u32 DtzMagic = 0xa50c66d7;
+
+// Layout bits in the byte after the signature.
+constexpr unsigned BothSides = 1;  // WDL stores separate records for each side to move
+constexpr unsigned HasPawns  = 2;  // Pawn files have one section per leading pawn file
+
+enum RecordFlag : unsigned {
+    BlackToMove  = 1,    // Side to move of a one-sided DTZ record
+    MappedValues = 2,    // DTZ values index per-outcome distance maps
+    WinPlies     = 4,    // Win distances are stored in plies instead of moves
+    LossPlies    = 8,    // Loss distances are stored in plies instead of moves
+    WideMap      = 16,   // Distance map entries are 16 bits instead of 8
+    SingleValue  = 128,  // Every position in the record has the same value
+};
+
+// The data is padded to 64 bytes and followed by a 16-byte checksum.
+constexpr int Alignment = 64, ChecksumBytes = 16;
+
+// Dictionary entries pack two 12-bit symbol ids into three bytes.
+constexpr int      SymbolBits = 12;
+constexpr unsigned SymbolMask = (1 << SymbolBits) - 1;
+constexpr unsigned MaxSymbols = 1 << SymbolBits;
+// A right child of all ones marks a literal value stored in the left child.
+constexpr unsigned Literal      = SymbolMask;
+constexpr int      MaxExpansion = 256;
+
+// Each sparse index entry holds a 32-bit block number and a 16-bit offset.
+constexpr int SparseEntryBytes = 6;
+
+constexpr int FlipRanks = SQ_A8, FlipFiles = 7;
+
+constexpr int Rule50Plies = 100;
+
 struct Mapping {
     Mapping()                          = default;
     Mapping(const Mapping&)            = delete;
@@ -48,7 +83,7 @@ struct Mapping {
     bool open(const std::filesystem::path& path) {
         std::error_code ec;
         auto            length = std::filesystem::file_size(path, ec);
-        if (ec || length % 64 != 16 || length > std::numeric_limits<usize>::max())
+        if (ec || length % Alignment != ChecksumBytes || length > std::numeric_limits<usize>::max())
             return false;
         size = usize(length);
     #ifdef _WIN32
@@ -122,30 +157,36 @@ struct Cursor {
     void align(usize n) { take((-offset) & (n - 1)); }
 };
 
-constexpr int x(int s) { return s % 8; }
-constexpr int y(int s) { return s / 8; }
-constexpr int edge(int s) { return std::min(x(s), 7 - x(s)); }
+constexpr int  x(int s) { return s % 8; }
+constexpr int  y(int s) { return s / 8; }
+constexpr int  edge(int s) { return std::min(x(s), 7 - x(s)); }
+constexpr bool on_diagonal(int s) { return x(s) == y(s); }
 // The highest number selects the leader and counts the squares left
 // for its companions. A2 leaves 47. A3 rules out both A2 and H2, leaving 45.
 constexpr int pawn_number(int s) { return 47 - 12 * edge(s) - 2 * (y(s) - 1) - (x(s) >= 4); }
 // The first pawnless square folds into A1-D1-D4, with diagonal squares last.
 constexpr int anchors[] = {1, 2, 3, 10, 11, 19, 0, 9, 18, 27};
 
-// When the first king is on the diagonal, reflection still identifies
-// pairs on opposite sides of it. The 21 pairs with both kings on the
-// diagonal follow the other 441 in the file's numbering.
+// Two kings have 462 placements up to symmetry. When the first king is on
+// the diagonal, reflection still identifies pairs on opposite sides of it.
+// The 21 pairs with both kings on the diagonal follow the other 441 in the
+// file's numbering.
+constexpr int KingPairs = 462, DiagonalKingPairs = 21;
+
 constexpr auto king_pairs() {
     std::array<std::array<int, 64>, 64> pairs{};
-    int                                 ordinary = 0, deferred = 441;
+    int                                 ordinary = 0, deferred = KingPairs - DiagonalKingPairs;
     for (int a : anchors)
         for (int b = 0; b < 64; ++b)
         {
-            int dx = x(a) - x(b), dy = y(a) - y(b);
-            if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1)
+            int  dx = x(a) - x(b), dy = y(a) - y(b);
+            bool adjacent = dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1;
+            if (adjacent || (on_diagonal(a) && y(b) > x(b)))
                 continue;
-            if (x(a) == y(a) && y(b) > x(b))
-                continue;
-            pairs[a][b] = x(a) == y(a) && x(b) == y(b) ? deferred++ : ordinary++;
+            if (on_diagonal(a) && on_diagonal(b))
+                pairs[a][b] = deferred++;
+            else
+                pairs[a][b] = ordinary++;
         }
     return pairs;
 }
@@ -184,8 +225,11 @@ constexpr auto Squares = [] {
     {
         if (x(s) > y(s))
             table[s].triangle = u8(triangle++);
-        table[s].transpose  = u8(8 * x(s) + y(s));
-        table[s].reflection = u8((x(s) >= 4 ? 7 : 0) | (y(s) >= 4 ? 56 : 0));
+        table[s].transpose = u8(8 * x(s) + y(s));
+        if (x(s) >= 4)
+            table[s].reflection |= FlipFiles;
+        if (y(s) >= 4)
+            table[s].reflection |= FlipRanks;
         if (y(s) > 0 && y(s) < 7)
             table[s].pawn = u8(pawn_number(s));
     }
@@ -194,19 +238,36 @@ constexpr auto Squares = [] {
     return table;
 }();
 
-// The first square off the diagonal fixes the reflection. The four ranges
-// have 6×63×62, 4×28×62, 4×7×28 and 4×7×6 entries respectively.
+// The first square off the diagonal selects one of four consecutive ranges.
 // Unlike the king-pair index, these ranges include adjacent kings.
+constexpr int FirstOff    = 0;
+constexpr int SecondOff   = FirstOff + 6 * 63 * 62;
+constexpr int ThirdOff    = SecondOff + 4 * 28 * 62;
+constexpr int AllOn       = ThirdOff + 4 * 7 * 28;
+constexpr int UniqueTrios = AllOn + 4 * 7 * 6;
+
 int triple(int a, int b, int c) {
-    int u = a < b, v = (a < c) + (b < c);
-    if (x(a) != y(a))
-        return (63 * Squares[a].anchor + b - u) * 62 + c - v;
-    if (x(b) != y(b))
-        return (378 + 28 * y(a) + Squares[b].triangle) * 62 + c - v;
-    int ab = 7 * y(a) + y(b) - u;
-    if (x(c) != y(c))
-        return 30380 + ab * 28 + Squares[c].triangle;
-    return 31164 + ab * 6 + y(c) - v;
+    // Later men skip the squares taken by earlier ones.
+    int bSkip = a < b, cSkip = (a < c) + (b < c);
+    if (!on_diagonal(a))
+        return FirstOff + (63 * Squares[a].anchor + b - bSkip) * 62 + c - cSkip;
+    if (!on_diagonal(b))
+        return SecondOff + (28 * y(a) + Squares[b].triangle) * 62 + c - cSkip;
+    int ab = 7 * y(a) + y(b) - bSkip;
+    if (!on_diagonal(c))
+        return ThirdOff + ab * 28 + Squares[c].triangle;
+    return AllOn + ab * 6 + y(c) - cSkip;
+}
+
+// Inserts value into the sorted array a[0..count). Most groups hold one man.
+void insert_sorted(int a[], int count, int value) {
+    int j = count;
+    while (j && a[j - 1] > value)
+    {
+        a[j] = a[j - 1];
+        --j;
+    }
+    a[j] = value;
 }
 
 struct Group {
@@ -222,8 +283,9 @@ struct Placement {
 
     bool
     parse(const u8* descriptor, int shift, const Material& counts, int men, Piece pawn, int file) {
-        auto nibble        = [&](int i) { return (descriptor[i] >> shift) & 15; };
-        opposing           = counts[W_PAWN] && counts[B_PAWN];
+        auto nibble = [&](int i) { return (descriptor[i] >> shift) & 15; };
+        opposing    = counts[W_PAWN] && counts[B_PAWN];
+
         Material remaining = counts;
         for (int i = 0; i < men; ++i)
         {
@@ -231,133 +293,177 @@ struct Placement {
             if (--remaining[pieces[i]] < 0)
                 return false;
         }
+
         // The generator chooses piece order for compression. Only the leading
         // group can mix piece types. For example, KNNvK groups the kings
         // together, while KPPvKP typically starts with P, PP, K, K.
         if (pawn != NO_PIECE)
         {
-            if (pieces[0] != pawn || (opposing && pieces[counts[pawn]] != ~pawn))
+            bool leadsWithPawn   = pieces[0] == pawn;
+            bool opposingFollows = !opposing || pieces[counts[pawn]] == ~pawn;
+            if (!leadsWithPawn || !opposingFollows)
                 return false;
         }
         else
         {
-            int singles = std::count(counts.begin(), counts.end(), 1);
+            // Three unique men lead together when available, otherwise the kings.
+            int singles = int(std::count(counts.begin(), counts.end(), 1));
             int k       = singles > 2 ? 3 : 2;
             for (int i = 0; i < k; ++i)
                 if (counts[pieces[i]] != 1)
                     return false;
-            groups.push_back({0, k, k == 3 ? 31332u : 462u, 0});
+            groups.push_back({0, k, u64(k == 3 ? UniqueTrios : KingPairs), 0});
         }
 
-        for (int i = groups.empty() ? 0 : groups.front().end; i < men;)
+        int begin = groups.empty() ? 0 : groups.front().end;
+        while (begin < men)
         {
-            int k = counts[pieces[i]];
-            if (i + k > men || !std::all_of(pieces + i, pieces + i + k, [&](Piece p) {
-                    return p == pieces[i];
-                }))
+            int k = counts[pieces[begin]];
+            if (begin + k > men
+                || std::count(pieces + begin, pieces + begin + k, pieces[begin]) != k)
                 return false;
-            u64 radix = i == 0 ? PawnOffset[k][56 + file]
-                               : Choose[(opposing && groups.size() == 1 ? 48 : 64) - i][k];
-            groups.push_back({i, i + k, radix, 0});
-            i += k;
+            groups.push_back({begin, begin + k, group_radix(begin, k, file), 0});
+            begin += k;
         }
+
         // Placement order determines which squares are still free. Significance
         // slots independently determine how fast each group varies in the index.
-        int first = nibble(0), second = opposing ? nibble(1) : -1;
-        int n = int(groups.size());
+        int n      = int(groups.size());
+        int first  = nibble(0);
+        int second = opposing ? nibble(1) : -1;
         if (first >= n || second >= n || first == second)
             return false;
+
         // Every radix counts placements of disjoint men, so N <= 64^7.
         int next = 1 + opposing;
         for (int slot = 0; slot < n; ++slot)
         {
-            Group& g = groups[slot == first ? 0 : slot == second ? 1 : next++];
-            g.stride = positions;
-            positions *= g.radix;
+            int g;
+            if (slot == first)
+                g = 0;
+            else if (slot == second)
+                g = 1;
+            else
+                g = next++;
+            groups[g].stride = positions;
+            positions *= groups[g].radix;
         }
         return true;
     }
 
+    // Placements for k identical men once all earlier groups are placed.
+    u64 group_radix(int begin, int k, int file) const {
+        if (begin == 0)  // Leading pawns
+            return PawnOffset[k][SQ_A8 + file];
+        // Opposing pawns cannot use the first or last rank.
+        bool opposingPawns = opposing && groups.size() == 1;
+        int  free          = (opposingPawns ? 48 : 64) - begin;
+        return Choose[free][k];
+    }
+
     u64 index(const Position& pos, bool flip, int leader) const {
-        int      squares[7];
-        int      n        = groups.back().end;
-        int      k        = groups.front().end;
-        int      rankMask = flip ? 56 : 0;
-        Bitboard used     = 0;
-        // The section lookup already located the leading pawn.
-        if (leader >= 0)
-        {
-            squares[0] = leader;
-            used       = square_bb(Square(leader ^ rankMask));
-        }
-        for (int i = leader >= 0 ? 1 : 0; i < n; ++i)
-        {
-            Piece    pc        = flip ? ~pieces[i] : pieces[i];
-            Bitboard available = pos.pieces(color_of(pc), type_of(pc)) & ~used;
-            if (!available)
-                return positions;
-            Square sq = lsb(available);
-            used |= square_bb(sq);
-            squares[i] = int(sq) ^ rankMask;
-        }
-        int mask = Squares[squares[0]].reflection;
-        if (leader >= 0)
-            mask &= 7;
-        for (int i = 0; i < n; ++i)
-            squares[i] ^= mask;
-        if (leader < 0)
-            for (int i = 0; i < k; ++i)
-            {
-                int s = squares[i];
-                if (s == Squares[s].transpose)
-                    continue;
-                if (s > Squares[s].transpose)
-                    for (int j = 0; j < n; ++j)
-                        squares[j] = Squares[squares[j]].transpose;
-                break;
-            }
+        int  squares[7];
+        bool pawns = leader >= 0;
+        if (!locate(pos, flip, leader, squares))
+            return positions;
+        canonicalize(squares, pawns);
 
         u64      index    = 0;
         Bitboard occupied = 0;
         for (const auto& g : groups)
         {
-            u64 rank = 0;
-            if (!g.begin && leader < 0)
-                rank = k == 2 ? Pair[squares[0]][squares[1]]
-                              : triple(squares[0], squares[1], squares[2]);
-            else
-            {
-                int ordinals[5], count = 0;
-                if (!g.begin)
-                    rank = PawnOffset[k][squares[0]];
-                for (int i = std::max(1, g.begin); i < g.end; ++i)
-                {
-                    int s       = squares[i];
-                    int ordinal = !g.begin ? Squares[s].pawn
-                                           : s - 8 * (opposing && g.begin == k)
-                                               - popcount(occupied & (square_bb(Square(s)) - 1));
-                    // Insert into the sorted prefix. Most groups contain just one man.
-                    int j = count++;
-                    while (j && ordinals[j - 1] > ordinal)
-                    {
-                        ordinals[j] = ordinals[j - 1];
-                        --j;
-                    }
-                    ordinals[j] = ordinal;
-                }
-                // Identical pieces are interchangeable. In KRRvK the two rooks
-                // occupy one of C(62, 2) pairs after removing the kings' squares.
-                // For sorted ordinals a < b the pair's rank is C(a, 1) + C(b, 2).
-                for (int i = 0; i < count; ++i)
-                    rank += Choose[ordinals[i]][i + 1];
-            }
-            for (int i = g.begin; i < g.end; ++i)
-                occupied |= square_bb(Square(squares[i]));
+            u64 rank = group_rank(g, squares, occupied, pawns);
             if (rank >= g.radix)
                 return positions;
             index += rank * g.stride;
+            for (int i = g.begin; i < g.end; ++i)
+                occupied |= square_bb(Square(squares[i]));
         }
         return index;
+    }
+
+   private:
+    int men() const { return groups.back().end; }
+    int leading_men() const { return groups.front().end; }
+
+    // Squares in descriptor order. The section lookup already found the leader.
+    bool locate(const Position& pos, bool flip, int leader, int squares[]) const {
+        int      mask = flip ? FlipRanks : 0;
+        int      i    = 0;
+        Bitboard used = 0;
+        if (leader >= 0)
+        {
+            squares[i++] = leader;
+            used         = square_bb(Square(leader ^ mask));
+        }
+        for (; i < men(); ++i)
+        {
+            Piece    pc        = flip ? ~pieces[i] : pieces[i];
+            Bitboard available = pos.pieces(color_of(pc), type_of(pc)) & ~used;
+            if (!available)
+                return false;
+            Square sq = lsb(available);
+            used |= square_bb(sq);
+            squares[i] = int(sq) ^ mask;
+        }
+        return true;
+    }
+
+    // Maps to the symmetric position the generator stored. Pawn tables only
+    // mirror files; pawnless tables also mirror ranks and the A1-H8 diagonal.
+    void canonicalize(int squares[], bool pawns) const {
+        int mask = Squares[squares[0]].reflection;
+        if (pawns)
+            mask &= FlipFiles;
+        for (int i = 0; i < men(); ++i)
+            squares[i] ^= mask;
+
+        if (pawns || !above_diagonal(squares))
+            return;
+        for (int i = 0; i < men(); ++i)
+            squares[i] = Squares[squares[i]].transpose;
+    }
+
+    bool above_diagonal(const int squares[]) const {
+        for (int i = 0; i < leading_men(); ++i)
+            if (!on_diagonal(squares[i]))
+                return squares[i] > Squares[squares[i]].transpose;
+        return false;
+    }
+
+    u64 group_rank(const Group& g, const int squares[], Bitboard occupied, bool pawns) const {
+        int k = leading_men();
+        if (g.begin == 0 && !pawns)
+            return k == 2 ? Pair[squares[0]][squares[1]]
+                          : triple(squares[0], squares[1], squares[2]);
+
+        u64 rank  = 0;
+        int first = g.begin;
+        if (g.begin == 0)
+        {
+            rank  = PawnOffset[k][squares[0]];
+            first = 1;
+        }
+        // Opposing pawns are numbered without the first rank.
+        int rankSkip = opposing && g.begin == k ? 8 : 0;
+
+        int ordinals[5], count = 0;
+        for (int i = first; i < g.end; ++i)
+        {
+            int s = squares[i];
+            int ordinal;
+            if (g.begin == 0)
+                ordinal = Squares[s].pawn;
+            else
+                ordinal = s - rankSkip - popcount(occupied & (square_bb(Square(s)) - 1));
+            insert_sorted(ordinals, count++, ordinal);
+        }
+        // Identical pieces are interchangeable. In KRRvK the two rooks
+        // occupy one of C(62, 2) pairs after removing the kings' squares.
+        // For sorted ordinals a < b the pair's rank is C(a, 1) + C(b, 2).
+        for (int i = 0; i < count; ++i)
+            rank += Choose[ordinals[i]][i + 1];
+        return rank;
     }
 };
 
@@ -368,6 +474,8 @@ struct Placement {
 struct Symbol {
     u16 left, right;
     i16 size = 0;
+
+    bool literal() const { return right == Literal; }
 };
 struct Code {
     unsigned length, first;
@@ -399,6 +507,8 @@ struct Record {
         u16 bits: 4;
     };
     std::vector<Skip> skips;
+
+    int map_width() const { return (flags & WideMap) ? 2 : 1; }
 
     const Code& code_for(u64 window) const {
         const Code* code = codes.data();
@@ -432,40 +542,46 @@ struct Record {
 
     // Negative size marks the active path, so a back edge rejects the dictionary.
     bool expand(unsigned id, int depth = 0) {
-        if (id >= symbols.size() || depth >= 256)
+        if (id >= symbols.size() || depth >= MaxExpansion)
             return false;
         Symbol& node = symbols[id];
         if (node.size)
             return node.size > 0;
-        node.size = -1;
-        if (node.right == 4095)
-            node.size = 1;
-        else
+        if (node.literal())
         {
-            if (!expand(node.left, depth + 1) || !expand(node.right, depth + 1))
-                return false;
-            node.size = symbols[node.left].size + symbols[node.right].size;
+            node.size = 1;
+            return true;
         }
-        return node.size <= 256;
+        node.size = -1;
+        if (!expand(node.left, depth + 1) || !expand(node.right, depth + 1))
+            return false;
+        node.size = symbols[node.left].size + symbols[node.right].size;
+        return node.size <= MaxExpansion;
     }
 
     bool header(Cursor& in) {
         flags = in.get();
-        if (flags & 128)
+        if (flags & SingleValue)
         {
             constant = in.get();
             return in.valid;
         }
-        unsigned b = in.get(), s = in.get(), padding = in.get();
-        blocks      = in.get(4);
-        lengthCount = blocks + padding;
-        unsigned hi = in.get(), lo = in.get();
-        if (!blocks || b >= 64 || s >= 64 || !lo || lo > hi || hi >= 64)
+        unsigned blockBits = in.get(), sparseBits = in.get(), padding = in.get();
+        blocks           = in.get(4);
+        lengthCount      = blocks + padding;
+        unsigned longest = in.get(), shortest = in.get();
+        if (!blocks || blockBits >= 64 || sparseBits >= 64)
             return false;
-        blockBytes = u64(1) << b;
-        spanBits   = s;
-        span       = u64(1) << s;
-        for (unsigned l = lo; l <= hi; ++l)
+        if (!shortest || shortest > longest || longest >= 64)
+            return false;
+        blockBytes = u64(1) << blockBits;
+        spanBits   = sparseBits;
+        span       = u64(1) << sparseBits;
+        return read_codes(in, shortest, longest) && read_symbols(in);
+    }
+
+    bool read_codes(Cursor& in, unsigned shortest, unsigned longest) {
+        for (unsigned l = shortest; l <= longest; ++l)
             codes.push_back({l, in.get(2), 0});
         // Syzygy assigns longer Huffman codes the lower numeric values.
         // Once left-aligned, the bases decrease with length. Equal bases
@@ -489,14 +605,18 @@ struct Record {
                 return false;
             code.base <<= 64 - code.length;
         }
+        return true;
+    }
+
+    bool read_symbols(Cursor& in) {
         unsigned count = in.get(2);
-        if (!count || count > 4096)
+        if (!count || count > MaxSymbols)
             return false;
         symbols.reserve(count);
         for (unsigned i = 0; i < count; ++i)
         {
             unsigned pair = in.get(3);
-            symbols.push_back({u16(pair & 4095), u16(pair >> 12)});
+            symbols.push_back({u16(pair & SymbolMask), u16(pair >> SymbolBits)});
         }
         in.align(2);
         for (unsigned i = 0; i < count; ++i)
@@ -507,9 +627,9 @@ struct Record {
     }
 
     void read_maps(Cursor& in) {
-        if (!(flags & 2))
+        if (!(flags & MappedValues))
             return;
-        int width = flags & 16 ? 2 : 1;
+        int width = map_width();
         in.align(width);
         for (auto& map : maps)
         {
@@ -518,32 +638,38 @@ struct Record {
         }
     }
 
+    // Converts a stored DTZ value into signed plies for the WDL outcome.
+    // Returns zero when the value lies outside the distance map.
+    int distance(int value, int outcome) const {
+        bool cursed = std::abs(outcome) == 1;
+        if (flags & MappedValues)
+        {
+            // The generator numbers distances by decreasing frequency separately
+            // for wins, losses, cursed wins and blessed losses, in that order.
+            const auto& map = maps[(cursed ? 2 : 0) + (outcome < 0)];
+            if (unsigned(value) >= map.count)
+                return 0;
+            int width = map_width();
+            value     = little(map.values + value * width, width);
+        }
+        // Stored in moves unless flagged as plies. Cursed results always use moves.
+        unsigned pliesFlag = outcome > 0 ? WinPlies : LossPlies;
+        if (cursed || !(flags & pliesFlag))
+            value *= 2;
+        value += cursed ? Rule50Plies + 1 : 1;
+        return outcome > 0 ? value : -value;
+    }
+
+    // Returns the stored value at the index, or -1 when the data is invalid.
     int decode(u64 index) const {
+        if (flags & SingleValue)
+            return int(constant);
         if (index >= placement.positions)
             return -1;
-        // Entry k points to position k * span + span / 2. Starting at the
-        // midpoint bounds the walk in either direction. The final midpoint
-        // can land in padding, which has lengths but no compressed data.
-        auto entry  = sparse + 6 * (index >> spanBits);
-        u64  block  = little(entry, 4);
-        i64  offset = i64(index & (span - 1)) - i64(span / 2) + little(entry + 4, 2);
-        auto count  = [&] { return little(lengths + 2 * block, 2) + 1; };
-        if (block >= lengthCount)
-            return -1;
-        while (offset < 0)
-        {
-            if (!block)
-                return -1;
-            --block;
-            offset += count();
-        }
-        while (offset >= count())
-        {
-            offset -= count();
-            if (++block >= lengthCount)
-                return -1;
-        }
-        if (block >= blocks)
+
+        u64 block;
+        i64 offset;
+        if (!find_block(index, block, offset))
             return -1;
 
         const u8*      p         = payload + block * blockBytes;
@@ -606,20 +732,53 @@ struct Record {
                 offset -= symbols[id].size;
                 continue;
             }
-            while (symbols[id].right != 4095)
-            {
-                const auto& node     = symbols[id];
-                int         leftSize = symbols[node.left].size;
-                if (offset < leftSize)
-                    id = node.left;
-                else
-                {
-                    offset -= leftSize;
-                    id = node.right;
-                }
-            }
-            return symbols[id].left;
+            return expand_at(unsigned(id), int(offset));
         }
+    }
+
+   private:
+    // Finds the block holding the index and the position's offset inside it.
+    // Entry k points to position k * span + span / 2. Starting at the
+    // midpoint bounds the walk in either direction. The final midpoint
+    // can land in padding, which has lengths but no compressed data.
+    bool find_block(u64 index, u64& block, i64& offset) const {
+        auto entry = sparse + SparseEntryBytes * (index >> spanBits);
+        auto size  = [&] { return i64(little(lengths + 2 * block, 2)) + 1; };
+        block      = little(entry, 4);
+        offset     = i64(index & (span - 1)) - i64(span / 2) + little(entry + 4, 2);
+        if (block >= lengthCount)
+            return false;
+        while (offset < 0)
+        {
+            if (!block)
+                return false;
+            --block;
+            offset += size();
+        }
+        while (offset >= size())
+        {
+            offset -= size();
+            if (++block >= lengthCount)
+                return false;
+        }
+        return block < blocks;
+    }
+
+    // Walks down the pair tree to the literal at the offset.
+    int expand_at(unsigned id, int offset) const {
+        while (!symbols[id].literal())
+        {
+            const auto& node     = symbols[id];
+            int         leftSize = symbols[node.left].size;
+            if (offset < leftSize)
+                id = node.left;
+            else
+            {
+                offset -= leftSize;
+                id = node.right;
+            }
+        }
+        return symbols[id].left;
     }
 };
 }
@@ -636,13 +795,15 @@ struct File::Data {
             return false;
         Cursor in{mapping};
         bool   pawns = counts[W_PAWN] || counts[B_PAWN];
-        if (in.get(4) != (dtz ? 0xa50c66d7u : 0x5d23e871u)
-            || (in.get() & 3) != unsigned(!symmetric + 2 * pawns))
+
+        unsigned layout = (symmetric ? 0 : BothSides) | (pawns ? HasPawns : 0);
+        if (in.get(4) != (dtz ? DtzMagic : WdlMagic) || (in.get() & 3) != layout)
             return false;
+
         int men      = std::accumulate(counts.begin(), counts.end(), 0);
         int slots    = 1 + (counts[W_PAWN] && counts[B_PAWN]);
-        sides        = (!dtz && !symmetric) ? 2 : 1;
         int sections = pawns ? 4 : 1;
+        sides        = (!dtz && !symmetric) ? 2 : 1;
         records.resize(sections * sides);
         for (int f = 0; f < sections; ++f)
         {
@@ -656,10 +817,13 @@ struct File::Data {
                     return false;
             }
             for (int side = 0; side < sides; ++side)
-                if (!records[f * sides + side].placement.parse(desc, 4 * side, counts, men, pawn,
-                                                               f))
+            {
+                Placement& placement = records[f * sides + side].placement;
+                if (!placement.parse(desc, 4 * side, counts, men, pawn, f))
                     return false;
+            }
         }
+
         in.align(2);
         for (auto& r : records)
             if (!r.header(in))
@@ -672,86 +836,96 @@ struct File::Data {
         }
         for (auto& r : records)
             if (r.blocks)
-                r.sparse = in.take(1 + (r.placement.positions - 1) / r.span, 6);
+                r.sparse = in.take(1 + (r.placement.positions - 1) / r.span, SparseEntryBytes);
         for (auto& r : records)
             r.lengths = in.take(r.lengthCount, 2);
         for (auto& r : records)
             if (r.blocks)
             {
-                in.align(64);
+                in.align(Alignment);
                 r.payload = in.take(r.blocks, r.blockBytes);
             }
         return in.valid;
+    }
+
+    // The leading pawn has the highest pawn number among the pawns of its
+    // color. Returns -1 when the table or position has no such pawn.
+    int leading_pawn(const Position& pos, bool reverse) const {
+        if (pawn == NO_PIECE)
+            return -1;
+        int   leader = -1;
+        Color color  = color_of(reverse ? ~pawn : pawn);
+        for (Bitboard b = pos.pieces(color, PAWN); b;)
+        {
+            int s = int(pop_lsb(b)) ^ (reverse ? FlipRanks : 0);
+            if (leader < 0 || Squares[s].pawn > Squares[leader].pawn)
+                leader = s;
+        }
+        return leader;
     }
 };
 
 File::File()  = default;
 File::~File() = default;
 
-Tablebases::Result File::read(
-  const Position& pos, const Material& counts, bool symmetric, bool reverse, int outcome) const {
-    if (path.empty())
-        return {};
+const File::Data* File::load(const Material& counts, bool symmetric, bool dtz) const {
     // Acquire pairs with the release below so readers see the complete
     // mapping and index. A published null pointer caches a failed load.
-    if (!ready.load(std::memory_order_acquire))
+    if (ready.load(std::memory_order_acquire))
+        return data.get();
+
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!ready.load(std::memory_order_relaxed))
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!ready.load(std::memory_order_relaxed))
-        {
-            data = std::make_unique<Data>();
-            if (!data->parse(path, counts, symmetric, outcome != 0))
-                data.reset();
-            ready.store(true, std::memory_order_release);
-        }
+        data = std::make_unique<Data>();
+        if (!data->parse(path, counts, symmetric, dtz))
+            data.reset();
+        ready.store(true, std::memory_order_release);
     }
-    if (!data)
-        return Tablebases::Result::invalid_file();
-    int turn   = int(pos.side_to_move()) ^ int(reverse);
-    int leader = -1;
-    if (data->pawn != NO_PIECE)
-    {
-        Color color = color_of(reverse ? ~data->pawn : data->pawn);
-        for (Bitboard pawns = pos.pieces(color, PAWN); pawns;)
-        {
-            int s = int(pop_lsb(pawns)) ^ (reverse ? 56 : 0);
-            if (leader < 0 || Squares[s].pawn > Squares[leader].pawn)
-                leader = s;
-        }
-        if (leader < 0)
-            return Tablebases::Result::invalid_file();
-    }
+    return data.get();
+}
+
+Tablebases::Result File::read(
+  const Position& pos, const Material& counts, bool symmetric, bool reverse, int outcome) const {
+    using Result = Tablebases::Result;
+    if (path.empty())
+        return {};
+    const Data* d = load(counts, symmetric, outcome != 0);
+    if (!d)
+        return Result::invalid_file();
+
+    int leader = d->leading_pawn(pos, reverse);
+    if (d->pawn != NO_PIECE && leader < 0)
+        return Result::invalid_file();
+
+    int           turn    = int(pos.side_to_move()) ^ int(reverse);
     int           section = leader < 0 ? 0 : edge(leader);
-    const Record& r       = data->records[section * data->sides + (data->sides == 2 ? turn : 0)];
-    if (outcome && (!symmetric || leader >= 0) && int(r.flags & 1) != turn)
+    int           side    = d->sides == 2 ? turn : 0;
+    const Record& r       = d->records[section * d->sides + side];
+
+    bool dtz = outcome != 0;
+    if (dtz && (!symmetric || leader >= 0) && int(r.flags & BlackToMove) != turn)
         return {0, Tablebases::CHANGE_STM};
 
     // A constant still belongs to a particular section and turn, and its
     // literal may need the same DTZ mapping as a compressed value.
-    int value =
-      (r.flags & 128) ? int(r.constant) : r.decode(r.placement.index(pos, reverse, leader));
+    u64 index = (r.flags & SingleValue) ? 0 : r.placement.index(pos, reverse, leader);
+    int value = r.decode(index);
     if (value < 0)
-        return Tablebases::Result::invalid_file();
-    if (!outcome)
+        return Result::invalid_file();
+
+    if (!dtz)
     {
+        // Stored WDL values 0..4 stand for scores -2..2.
         if (value > 4)
-            return Tablebases::Result::invalid_file();
+            return Result::invalid_file();
         return {value - 2, Tablebases::OK};
     }
-    if (r.flags & 2)
-    {
-        // The generator numbers distances by decreasing frequency separately
-        // for wins, losses, cursed wins and blessed losses, in that order.
-        const auto& map = r.maps[(std::abs(outcome) == 1 ? 2 : 0) + (outcome < 0)];
-        if (unsigned(value) >= map.count)
-            return Tablebases::Result::invalid_file();
-        int width = r.flags & 16 ? 2 : 1;
-        value     = little(map.values + value * width, width);
-    }
-    if (std::abs(outcome) == 1 || !(r.flags & (outcome > 0 ? 4 : 8)))
-        value *= 2;
-    value += std::abs(outcome) == 1 ? 101 : 1;
-    return {outcome > 0 ? value : -value, Tablebases::OK};
+
+    int plies = r.distance(value, outcome);
+    if (!plies)
+        return Result::invalid_file();
+    return {plies, Tablebases::OK};
 }
 }
 #endif

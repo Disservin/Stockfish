@@ -42,6 +42,8 @@ class File {
 
    private:
     struct Data;
+    // Maps and parses the file on first use. Returns null if that failed.
+    const Data*                   load(const Material&, bool symmetric, bool dtz) const;
     mutable std::unique_ptr<Data> data;
     mutable std::mutex            mutex;
     mutable std::atomic<bool>     ready{false};
