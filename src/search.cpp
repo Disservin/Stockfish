@@ -1185,18 +1185,18 @@ moves_loop:  // When in check, search starts here
 
     // If the root is a decisive TB position ranked by DTZ, the search does not probe
     // tables. Still, at nodes where the winning side to move is winning according to
-    // WDL, skip moves that throw away the win. Unlike TB scores, this never stops
-    // the search from proving a mate. A winning WDL value guarantees that at least
-    // one move keeps the win, independently of the rule50 counter.
+    // WDL, skip captures and pawn moves that throw away the win. Quiet piece moves
+    // rarely change the WDL result in such endgames and are not probed. Unlike TB
+    // scores, this never stops the search from proving a mate. A winning WDL value
+    // guarantees that at least one move keeps the win, independently of the rule50
+    // counter, so the node is probed lazily before the first move is skipped.
     const int tbDrawScore = tbConfig.useRule50 ? 1 : 0;
-    bool      tbPrune     = false;
-    if (!rootNode && tbConfig.pruneCardinality
-        && (pos.side_to_move() == rootPos.side_to_move()) == tbConfig.rootSideWins
-        && pos.count<ALL_PIECES>() <= tbConfig.pruneCardinality && !pos.can_castle(ANY_CASTLING))
-    {
-        auto result = tablebases.probe_wdl(pos);
-        tbPrune     = result && result.score > tbDrawScore;
-    }
+    int       tbPrune     = !rootNode && tbConfig.pruneCardinality
+                    && (pos.side_to_move() == rootPos.side_to_move()) == tbConfig.rootSideWins
+                    && pos.count<ALL_PIECES>() <= tbConfig.pruneCardinality
+                    && !pos.can_castle(ANY_CASTLING)
+                                ? -1  // Not probed yet
+                                : 0;
 
     int moveCount = 0;
 
@@ -1215,15 +1215,26 @@ moves_loop:  // When in check, search starts here
         if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
             continue;
 
-        // Skip moves of the winning side that do not keep the TB win
-        if (tbPrune)
+        // Skip zeroing moves of the winning side that do not keep the TB win
+        if (tbPrune && (pos.capture_stage(move) || type_of(pos.moved_piece(move)) == PAWN))
         {
-            pos.do_move(move);
-            auto result = tablebases.probe_wdl(pos);
-            pos.undo_move(move);
+            if (tbPrune == -1)
+            {
+                auto result = tablebases.probe_wdl(pos);
+                tbHits += bool(result);
+                tbPrune = result && result.score > tbDrawScore;
+            }
 
-            if (result && result.score >= -tbDrawScore)
-                continue;
+            if (tbPrune)
+            {
+                pos.do_move(move);
+                auto result = tablebases.probe_wdl(pos);
+                pos.undo_move(move);
+                tbHits += bool(result);
+
+                if (result && result.score >= -tbDrawScore)
+                    continue;
+            }
         }
 
         ss->moveCount = ++moveCount;
