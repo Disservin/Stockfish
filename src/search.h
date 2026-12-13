@@ -346,10 +346,6 @@ class Worker {
     ContinuationHistory (&continuationHistory)[2][2];
 
    private:
-    // Families owned by nodes on this worker's own search stack, by ply.
-    // Every worker may own families, so every worker produces work.
-    std::array<ReplyFamily*, MAX_PLY> families{};
-
     // Set while this worker tests one cell of another worker's family.
     ReplyFamily* activeFamily = nullptr;
     usize        activeColumn = 0;

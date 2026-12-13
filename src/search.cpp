@@ -302,10 +302,7 @@ constexpr Depth ProducerDepth = 6;
 
 struct ReplyScope {
     std::shared_ptr<ReplyFamily> family;
-    ReplyFamily**                slot = nullptr;
     ~ReplyScope() {
-        if (slot)
-            *slot = nullptr;
         if (family)
             (family->pv ? family->retired : family->cancelled)
               .store(true, std::memory_order_relaxed);
@@ -619,7 +616,21 @@ void Search::Worker::search_replies() {
                       search<NonPV>(rootPos, ss, f.threshold, f.threshold + 1, f.depth, false);
                     undo_move(rootPos, (--ss)->currentMove);
                     if (!stopped() && !is_decisive(v))
+                    {
                         column.scores[ri].store(v, std::memory_order_relaxed);
+                        // A refuting reply bounds the row's child from below,
+                        // like a fail high there at one ply more. Publish it
+                        // through the TT, so every worker's ordinary cutoff
+                        // and move ordering logic can use it, in this search
+                        // and in later ones, on any path to this position.
+                        if (v <= f.threshold)
+                        {
+                            auto [hit, data, writer] = tt.probe(rootPos.key());
+                            writer.write(rootPos.key(), value_to_tt(-v, ss->ply), hit && data.is_pv,
+                                         BOUND_LOWER, f.depth + 1, column.reply,
+                                         hit ? data.eval : VALUE_NONE, tt.generation());
+                        }
+                    }
                 }
                 undo_move(rootPos, (--ss)->currentMove);
                 defensePly = -1;
@@ -1517,41 +1528,7 @@ moves_loop:  // When in check, search starts here
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
 
 
-    // A column belongs to the exact parent on this worker's own stack.
-    // Keep the TT move first when one is available.
-    Move               preferred = ttData.move;
-    const ReplyFamily* parent    = nullptr;
-    usize              row       = 0;
-    if (!PvNode && !excludedMove && threads.size() > 1)
-    {
-        auto* f = families[ss->ply - 1];
-        if (f && f->ready.load(std::memory_order_acquire))
-            for (; row < f->rows.size(); ++row)
-                if (f->rows[row].key == posKey && f->rows[row].move == (ss - 1)->currentMove)
-                {
-                    parent = f;
-                    // One legal reply with an upper bound on its child
-                    // suffices for a lower bound here. Require a spare ply
-                    // over the ordinary child depth. Never infer a cutoff
-                    // from the absence of a refutation.
-                    for (const auto& c : f->columns)
-                    {
-                        Value v = c.scores[row].load(std::memory_order_relaxed);
-                        if (!is_valid(v) || v > f->threshold || -v < beta)
-                            continue;
-                        if (cutNode && !ss->ttPv && !nmpMinPly && f->depth >= depth
-                            && !is_decisive(beta) && pos.rule50_count() < 96 && pos.legal(c.reply))
-                            return -v;
-                        if (!preferred)
-                            preferred = c.reply;
-                        break;
-                    }
-                    break;
-                }
-    }
-    // Reuse a branching strategy across the rows of this column. The
-    // opponent may choose a different defense on every board. MovePicker
-    // checks legality again, and search verifies the continuation afresh.
+    Move preferred = ttData.move;
     // The table is shared by all workers testing the same column.
     if (!PvNode && ss->ply == defensePly && !preferred && !excludedMove)
         preferred = activeFamily->columns[activeColumn].continuation((ss - 1)->currentMove);
@@ -1607,11 +1584,7 @@ moves_loop:  // When in check, search starts here
                           ? depth > 2 && threads.idleHelpers.load(std::memory_order_relaxed) > 0
                           : allNode && depth >= ProducerDepth
                               && threads.sleepingHelpers.load(std::memory_order_relaxed) > 0))))
-            if ((scope.family = prepare_replies(ss, move, depth, alpha, PvNode)))
-            {
-                scope.slot  = &families[ss->ply];
-                *scope.slot = scope.family.get();
-            }
+            scope.family = prepare_replies(ss, move, depth, alpha, PvNode);
 
         ss->moveCount = ++moveCount;
 
@@ -1886,24 +1859,8 @@ moves_loop:  // When in check, search starts here
                 r += 1244;
 
             // If expected reduction is high, we reduce search depth here
-            Depth requested = newDepth - (r > 5114) - (r > 5309 && newDepth > 2);
-            // Same path, search role and requested depth. A fail-soft
-            // bound must still cut in the current window. A failed reply
-            // resolves only this move, never the entire parent.
-            Value result = VALUE_NONE;
-            if (parent && cutNode && !extension && parent->depth == requested && !nmpMinPly
-                && !is_decisive(beta) && pos.rule50_count() < 96)
-                for (const auto& c : parent->columns)
-                    if (c.reply == move)
-                    {
-                        Value v = c.scores[row].load(std::memory_order_relaxed);
-                        if (is_valid(v) && (v <= parent->threshold) == (v <= -beta))
-                            result = v;
-                        break;
-                    }
-            value = result == VALUE_NONE
-                    ? -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, requested, !cutNode)
-                    : -result;
+            value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha,
+                                   newDepth - (r > 5114) - (r > 5309 && newDepth > 2), !cutNode);
         }
 
         // Step 20. For PV nodes only, do a full PV search on the first move
