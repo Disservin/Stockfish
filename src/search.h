@@ -28,6 +28,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <cstring>
 
@@ -343,7 +344,15 @@ class Worker {
     ContinuationHistory (&continuationHistory)[2][2];
 
    private:
+    // Private to a helper while testing one reply across a family.
+    int defensePly = -1;
+    std::unordered_map<Move, Move, Move::MoveHash> continuations;
+
     bool iterative_deepening();
+    void prepare_replies(Value score);
+    void search_replies();
+    void clear_replies();
+    Move covered_reply(Key key, int ply) const;
 
     void
     do_move(Position& pos, const Move move, const bool givesCheck, const bool capture, Stack& ss);

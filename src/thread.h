@@ -19,7 +19,9 @@
 #ifndef THREAD_H_INCLUDED
 #define THREAD_H_INCLUDED
 
+#include <array>
 #include <atomic>
+#include <deque>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -108,6 +110,35 @@ class Thread {
 };
 
 
+// A row is a deviation from the previous PV. Each column tests a single
+// reply across those rows. Only the coverage bits change after publication.
+struct ReplyFamily {
+    Search::RootPVMoves prefix;
+    std::vector<Move>   moves;
+    std::vector<Key>    keys;
+    Depth               depth;
+    Value               threshold;
+    bool                seekMate;
+    std::atomic<bool>   cancelled{false};
+
+    struct Column {
+        Move                                                reply;
+        std::array<std::atomic<u64>, (MAX_MOVES + 63) / 64> coverage{};
+
+        bool covers(usize row) const {
+            return coverage[row / 64].load(std::memory_order_relaxed) & (u64(1) << (row % 64));
+        }
+    };
+    std::deque<Column> columns;
+
+    Move refutation(usize row) const {
+        for (const auto& column : columns)
+            if (column.covers(row))
+                return column.reply;
+        return Move::none();
+    }
+};
+
 // ThreadPool struct handles all the threads-related stuff like init, starting,
 // parking and, most importantly, launching a thread. All the access to threads
 // is done through this class.
@@ -144,7 +175,6 @@ class ThreadPool {
     Thread*                main_thread() const { return threads.front().get(); }
     u64                    nodes_searched() const;
     u64                    tb_hits() const;
-    Thread*                get_best_thread() const;
     void                   start_searching();
     void                   wait_for_search_finished() const;
 
@@ -164,6 +194,17 @@ class ThreadPool {
     auto empty() const noexcept { return threads.empty(); }
 
    private:
+    friend class Search::Worker;
+    struct ReplyJob {
+        std::shared_ptr<ReplyFamily> family;
+        usize                        column;
+    };
+    std::mutex              replyMutex;
+    std::condition_variable replyReady;
+    std::deque<ReplyJob>    replyJobs;
+    // Main thread only. In-flight jobs keep old families alive.
+    std::array<std::shared_ptr<ReplyFamily>, MAX_PLY> families;
+
     std::vector<std::unique_ptr<Thread>> threads;
     std::vector<NumaIndex>               boundThreadToNumaNode;
 

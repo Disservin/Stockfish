@@ -28,6 +28,8 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
+#include <mutex>
+#include <vector>
 #include <memory>
 #include <ratio>
 #include <string>
@@ -200,10 +202,10 @@ void Search::Worker::start_searching() {
 
     accumulatorStack.reset();
 
-    // Non-main threads go directly to iterative_deepening()
+    // Only the main worker searches the root.
     if (!is_mainthread())
     {
-        iterative_deepening();
+        search_replies();
         return;
     }
 
@@ -239,6 +241,9 @@ void Search::Worker::start_searching() {
     // just reset threads.ponder).
     threads.stop = true;
 
+    if (threads.size() > 1)
+        clear_replies();
+
     // Wait until all threads have finished
     threads.wait_for_search_finished();
 
@@ -248,31 +253,181 @@ void Search::Worker::start_searching() {
         main_manager()->tm.advance_nodes_time(threads.nodes_searched()
                                               - limits.inc[rootPos.side_to_move()]);
 
-    Worker* bestThread = this;
-    Skill   skill =
-      Skill(options["Skill Level"], options["UCI_LimitStrength"] ? int(options["UCI_Elo"]) : 0);
+    main_manager()->bestPreviousScore        = rootMoves[0].score;
+    main_manager()->bestPreviousAverageScore = rootMoves[0].averageScore;
 
-    if (!limits.depth && !skill.enabled())
-        bestThread = threads.get_best_thread()->worker.get();
-
-    main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
-    main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore;
-
-    if (bestThread->rootMoves[0].pv.size() == 1
-        && bestThread->rootMoves[0].extract_ponder_from_tt(tt, rootPos))
+    if (rootMoves[0].pv.size() == 1 && rootMoves[0].extract_ponder_from_tt(tt, rootPos))
         uciPvSent = false;
 
     // Send PV info if it has changed since last output in iterative_deepening()
-    if (!uciPvSent || bestThread != this)
-        main_manager()->output_pv(*bestThread, threads, tt, bestThread->rootDepth);
+    if (!uciPvSent)
+        main_manager()->output_pv(*this, threads, tt, rootDepth);
 
     // In rare cases, output_pv() may change the ponder move through syzygy_extend_pv()
     std::string ponder;
-    if (bestThread->rootMoves[0].pv.size() > 1)
-        ponder = UCIEngine::move(bestThread->rootMoves[0].pv[1], rootPos.is_chess960());
+    if (rootMoves[0].pv.size() > 1)
+        ponder = UCIEngine::move(rootMoves[0].pv[1], rootPos.is_chess960());
 
-    auto bestmove = UCIEngine::move(bestThread->rootMoves[0].pv[0], rootPos.is_chess960());
+    auto bestmove = UCIEngine::move(rootMoves[0].pv[0], rootPos.is_chess960());
     main_manager()->updates.onBestmove(bestmove, ponder);
+}
+
+void Search::Worker::clear_replies() {
+    {
+        std::lock_guard lock(threads.replyMutex);
+        threads.replyJobs.clear();
+        for (auto& f : threads.families)
+            if (f)
+            {
+                f->cancelled = true;
+                f.reset();
+            }
+    }
+    if (threads.stop)
+        threads.replyReady.notify_all();
+}
+
+void Search::Worker::prepare_replies(Value score) {
+    clear_replies();
+    if (!is_valid(score) || is_decisive(score))
+        return;
+
+    std::deque<ThreadPool::ReplyJob> jobs;
+    int                              ply = 0;
+    for (Move pvMove : lastIterationIdxPV)
+    {
+        if (threads.stop || ply + 2 > rootDepth || !rootPos.legal(pvMove))
+            break;
+
+        // Start below the root. Seed columns with replies seen in the TT
+        // after different deviations, most frequent first.
+        if (ply)
+        {
+            auto f = std::make_shared<ReplyFamily>();
+            f->prefix.assign(lastIterationIdxPV.begin(), lastIterationIdxPV.begin() + ply);
+            f->depth     = rootDepth;
+            f->threshold = ply % 2 ? -score : score;
+            f->seekMate  = seekMate;
+            std::vector<std::pair<Move, int>> seeds;
+            for (Move m : MoveList<ALL>(rootPos))
+            {
+                if (m == pvMove)
+                    continue;
+                rootPos.do_move(m);
+                f->moves.push_back(m);
+                f->keys.push_back(rootPos.key());
+                auto [hit, data, writer] = tt.probe(rootPos.key());
+                if (hit && data.move.is_ok() && rootPos.legal(data.move))
+                {
+                    auto it = std::find_if(seeds.begin(), seeds.end(),
+                                           [&](auto& seed) { return seed.first == data.move; });
+                    if (it == seeds.end())
+                        seeds.emplace_back(data.move, 1);
+                    else
+                        ++it->second;
+                }
+                rootPos.undo_move(m);
+            }
+            if (f->moves.size() > 1 && !seeds.empty())
+            {
+                std::stable_sort(seeds.begin(), seeds.end(),
+                                 [](auto& a, auto& b) { return a.second > b.second; });
+                threads.families[ply] = f;
+                for (auto seed : seeds)
+                    f->columns.emplace_back().reply = seed.first;
+            }
+        }
+        rootPos.do_move(pvMove);
+        ++ply;
+    }
+    while (ply)
+        rootPos.undo_move(lastIterationIdxPV[--ply]);
+
+    // Give each family its most promising strategy before trying alternatives.
+    for (usize column = 0;; ++column)
+    {
+        usize before = jobs.size();
+        for (auto& f : threads.families)
+            if (f && column < f->columns.size())
+                jobs.push_back({f, column});
+        if (jobs.size() == before)
+            break;
+    }
+    {
+        std::lock_guard lock(threads.replyMutex);
+        threads.replyJobs.swap(jobs);
+    }
+    threads.replyReady.notify_all();
+}
+
+Move Search::Worker::covered_reply(Key key, int ply) const {
+    if (ply > 1)
+        if (const auto& f = threads.families[ply - 1])
+            for (usize i = 0; i < f->keys.size(); ++i)
+                if (f->keys[i] == key)
+                    return f->refutation(i);
+    return Move::none();
+}
+
+void Search::Worker::search_replies() {
+    while (true)
+    {
+        ThreadPool::ReplyJob job;
+        {
+            std::unique_lock lock(threads.replyMutex);
+            threads.replyReady.wait(lock,
+                                    [&] { return threads.stop || !threads.replyJobs.empty(); });
+            if (threads.stop)
+                return;
+            job = std::move(threads.replyJobs.front());
+            threads.replyJobs.pop_front();
+        }
+        auto& f                    = *job.family;
+        auto& column               = f.columns[job.column];
+        rootDepth                  = f.depth;
+        seekMate                   = f.seekMate;
+        Stack  stack[MAX_PLY + 10] = {};
+        Stack* ss                  = stack + 7;
+        for (int i = -7; i <= MAX_PLY + 2; ++i)
+        {
+            ss[i].ply                           = i;
+            ss[i].staticEval                    = VALUE_NONE;
+            ss[i].continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
+            ss[i].continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
+        }
+        auto push = [&](Move m) {
+            ss->inCheck    = bool(rootPos.checkers());
+            ss->staticEval = ss->inCheck ? (ss - 2)->staticEval : evaluate(rootPos);
+            ss->moveCount  = 1;
+            do_move(rootPos, m, rootPos.gives_check(m), rootPos.capture_stage(m), *ss);
+            ++ss;
+        };
+        for (Move m : f.prefix)
+            push(m);
+
+        defensePly = ss->ply + 3;
+        continuations.clear();
+        for (usize i = 0; i < f.moves.size() && !threads.stop && !f.cancelled; ++i)
+        {
+            if (f.refutation(i))
+                continue;
+            push(f.moves[i]);
+            if (rootPos.legal(column.reply) && !rootPos.is_draw(ss->ply))
+            {
+                push(column.reply);
+                // After two plies the original player is on move again.
+                // Re-evaluate the entire defense on this particular board.
+                Value v = search<NonPV>(rootPos, ss, f.threshold, f.threshold + 1,
+                                        rootDepth - ss->ply, false);
+                undo_move(rootPos, (--ss)->currentMove);
+                if (v <= f.threshold && !threads.stop && !f.cancelled)
+                    column.coverage[i / 64].fetch_or(u64(1) << (i % 64), std::memory_order_relaxed);
+            }
+            undo_move(rootPos, (--ss)->currentMove);
+        }
+        for (usize i = f.prefix.size(); i; --i)
+            undo_move(rootPos, (--ss)->currentMove);
+    }
 }
 
 // Main iterative deepening loop. It calls search() repeatedly with increasing
@@ -280,7 +435,7 @@ void Search::Worker::start_searching() {
 // the search, or the maximum search depth is reached.
 bool Search::Worker::iterative_deepening() {
 
-    SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
+    SearchManager* mainThread = main_manager();
 
     PVMoves pv;
 
@@ -311,13 +466,10 @@ bool Search::Worker::iterative_deepening() {
 
     ss->pv = &pv;
 
-    if (mainThread)
-    {
-        if (mainThread->bestPreviousScore == VALUE_INFINITE)
-            mainThread->iterValue.fill(VALUE_ZERO);
-        else
-            mainThread->iterValue.fill(mainThread->bestPreviousScore);
-    }
+    if (mainThread->bestPreviousScore == VALUE_INFINITE)
+        mainThread->iterValue.fill(VALUE_ZERO);
+    else
+        mainThread->iterValue.fill(mainThread->bestPreviousScore);
 
     usize multiPV = usize(options["MultiPV"]);
     Skill skill(options["Skill Level"], options["UCI_LimitStrength"] ? int(options["UCI_Elo"]) : 0);
@@ -341,7 +493,7 @@ bool Search::Worker::iterative_deepening() {
 
     // Iterative deepening loop until requested to stop or the target depth is reached
     while (rootDepth + 1 < MAX_PLY && !threads.stop
-           && !(limits.depth && mainThread && rootDepth >= limits.depth))
+           && !(limits.depth && rootDepth >= limits.depth))
     {
         rootDepth++;
 
@@ -349,8 +501,7 @@ bool Search::Worker::iterative_deepening() {
         int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
 
         // Signal the start of a new iteration
-        if (mainThread)
-            uciPvSent = false;
+        uciPvSent = false;
 
         // Save the last iteration's scores before the first PV line is searched and
         // all the move scores except the (new) PV are set to -VALUE_INFINITE.
@@ -393,6 +544,9 @@ bool Search::Worker::iterative_deepening() {
                        : rootMoves[pvIdx].previousScore != -VALUE_INFINITE
                            && std::abs(rootMoves[pvIdx].previousScore) >= seekMateThreshold;
 
+            if (threads.size() > 1 && pvIdx == 0)
+                prepare_replies(rootMoves[pvIdx].previousScore);
+
             // Start with a small aspiration window and, in the case of a fail
             // high/low, enlarge the window progressively.
             int failedHighCnt = 0;
@@ -421,7 +575,7 @@ bool Search::Worker::iterative_deepening() {
                 // When failing high/low give some update before a re-search. To avoid
                 // excessive output that could hang GUIs like Fritz 19, only start
                 // at nodes > 10M (rather than depth N, which can be reached quickly).
-                if (mainThread && multiPV == 1 && (bestValue <= alpha || bestValue >= beta)
+                if (multiPV == 1 && (bestValue <= alpha || bestValue >= beta)
                     && nodes > NODES_LIMIT_OUTPUT)
                     main_manager()->output_pv(*this, threads, tt, rootDepth);
 
@@ -433,8 +587,7 @@ bool Search::Worker::iterative_deepening() {
                     alpha = std::max(bestValue - delta, -VALUE_INFINITE);
 
                     failedHighCnt = 0;
-                    if (mainThread)
-                        mainThread->stopOnPonderhit = false;
+                    mainThread->stopOnPonderhit = false;
                 }
                 else if (bestValue >= beta)
                 {
@@ -528,13 +681,13 @@ bool Search::Worker::iterative_deepening() {
             }
 
             // Having sorted the PV lines searched so far, we update the GUI
-            if (mainThread && !threads.stop && (pvIdx + 1 == multiPV || nodes > NODES_LIMIT_OUTPUT))
+            if (!threads.stop && (pvIdx + 1 == multiPV || nodes > NODES_LIMIT_OUTPUT))
             {
                 main_manager()->output_pv(*this, threads, tt, rootDepth);
                 uciPvSent = (pvIdx + 1 == multiPV);
             }
 
-            if (mainThread && !pvIdx)
+            if (!pvIdx)
                 totalEffort = u64(nodes);
 
             if (threads.stop)
@@ -568,7 +721,7 @@ bool Search::Worker::iterative_deepening() {
         // a mate score that was found in a previous iteration.
         if (abortedLossSearch || (rootMoves[0].score != -VALUE_INFINITE && forgottenMate))
         {
-            // Bring the last best move to the front for best thread selection
+            // Bring the last best move to the front for the final move selection
             if (!lastBestMovePV.empty())
             {
                 Utility::move_to_front(rootMoves, [&lastPV = std::as_const(lastBestMovePV)](
@@ -577,8 +730,7 @@ bool Search::Worker::iterative_deepening() {
                 rootMoves[0].pv                            = lastBestMovePV;
                 rootMoves[0].unset_inexact();
 
-                if (mainThread)
-                    uciPvSent = false;
+                uciPvSent = false;
             }
             // For an aborted d1 search we label the loss score as inexact
             else if (abortedLossSearch)
@@ -589,9 +741,6 @@ bool Search::Worker::iterative_deepening() {
         if (limits.mate && !threads.stop && is_mate_or_mated(rootMoves[0].score)
             && VALUE_MATE - std::abs(rootMoves[0].score) <= 2 * limits.mate)
             threads.stop = true;
-
-        if (!mainThread)
-            continue;
 
         // If the skill level is enabled and time is up, pick a sub-optimal best move
         if (skill.enabled() && skill.time_to_pick(rootDepth))
@@ -618,13 +767,10 @@ bool Search::Worker::iterative_deepening() {
 
             // Age out and update PV variability metric
             totBestMoveChanges /= 2;
-            for (auto&& th : threads)
-            {
-                totBestMoveChanges += th->worker->bestMoveChanges;
-                th->worker->bestMoveChanges = 0;
-            }
-
-            double bestMoveInstability = 1.077 + 2.229 * totBestMoveChanges / threads.size();
+            // Only one worker now produces root decisions.
+            totBestMoveChanges += bestMoveChanges;
+            bestMoveChanges            = 0;
+            double bestMoveInstability = 1.077 + 2.229 * totBestMoveChanges;
 
             double highBestMoveEffort = std::clamp(
               interpolate(i64(nodesEffort), i64(75800), i64(104510), 0.969, 0.714), 0.693, 0.838);
@@ -657,9 +803,6 @@ bool Search::Worker::iterative_deepening() {
         mainThread->iterValue[iterIdx] = rootMoves[0].score;
         iterIdx                        = (iterIdx + 1) & 3;
     }
-
-    if (!mainThread)
-        return false;
 
     mainThread->previousTimeReduction = timeReduction;
 
@@ -1181,7 +1324,25 @@ moves_loop:  // When in check, search starts here
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
 
 
-    MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
+    // A covered reply is only a move-ordering hint. Keep TT values, bounds
+    // and singular extension eligibility tied to the actual TT move.
+    Move preferred = ttData.move;
+    if (!PvNode && !excludedMove && is_mainthread() && threads.size() > 1 && (ss - 1)->followPV)
+    {
+        Move reply = covered_reply(posKey, ss->ply);
+        if (reply)
+            preferred = reply;
+    }
+    // Reuse a branching strategy across the rows of this column. The
+    // opponent may choose a different defense on every board. MovePicker
+    // checks legality again, and search verifies the continuation afresh.
+    if (!PvNode && ss->ply == defensePly && !preferred && !excludedMove)
+    {
+        auto it = continuations.find((ss - 1)->currentMove);
+        if (it != continuations.end())
+            preferred = it->second;
+    }
+    MovePicker mp(pos, preferred, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
                   &sharedHistory, ss->ply);
 
     value = bestValue;
@@ -1603,6 +1764,10 @@ moves_loop:  // When in check, search starts here
 
                 if (value >= beta)
                 {
+                    if (!PvNode && ss->ply == defensePly && !excludedMove
+                        && (ss - 1)->currentMove.is_ok())
+                        continuations[(ss - 1)->currentMove] = move;
+
                     // (*Scaler) Infrequent and small updates scale well
                     ss->cutoffCnt += (extension < 2) || PvNode;
                     assert(value >= beta);  // Fail high
