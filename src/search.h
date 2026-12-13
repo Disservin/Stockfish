@@ -28,7 +28,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 #include <cstring>
 
@@ -347,16 +346,20 @@ class Worker {
     ContinuationHistory (&continuationHistory)[2][2];
 
    private:
-    // Private to a helper while testing one reply across a family.
-    int                                            defensePly = -1;
-    std::unordered_map<Move, Move, Move::MoveHash> continuations;
+    // Families owned by nodes on this worker's own search stack, by ply.
+    // Every worker may own families, so every worker produces work.
+    std::array<ReplyFamily*, MAX_PLY> families{};
 
-    bool               iterative_deepening();
-    const ReplyFamily* activeFamily = nullptr;
-    bool               stopped() const;
-    std::shared_ptr<ReplyFamily> prepare_replies(Stack*, Move, Depth, Value);
-    bool build_replies(const std::shared_ptr<ReplyFamily>&);
-    void search_replies();
+    // Set while this worker tests one cell of another worker's family.
+    ReplyFamily* activeFamily = nullptr;
+    usize        activeColumn = 0;
+    int          defensePly   = -1;
+
+    bool                         iterative_deepening();
+    bool                         stopped() const;
+    std::shared_ptr<ReplyFamily> prepare_replies(Stack*, Move, Depth, Value, bool pv);
+    void                         build_replies(const std::shared_ptr<ReplyFamily>&);
+    void                         search_replies();
 
     void
     do_move(Position& pos, const Move move, const bool givesCheck, const bool capture, Stack& ss);

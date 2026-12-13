@@ -335,6 +335,36 @@ void ThreadPool::start_thinking(const OptionsMap&  options,
     main_thread()->start_searching();
 }
 
+// Hand out the next piece of strategy work. Called with replyMutex held.
+// An unbuilt family is offered once, to build it. A built family offers
+// one cell at a time, so its columns spread over all idle helpers.
+bool ThreadPool::claim_reply_job(ReplyJob& job) {
+    for (auto it = replyJobs.begin(); it != replyJobs.end();)
+    {
+        auto& f = **it;
+        if (f.cancelled.load(std::memory_order_relaxed)
+            || f.retired.load(std::memory_order_relaxed)
+            || (f.ready.load(std::memory_order_relaxed) && f.nextCell >= f.cells.size()))
+        {
+            it = replyJobs.erase(it);
+            continue;
+        }
+        if (!f.building)
+        {
+            f.building = true;
+            job        = {*it, BuildJob};
+            return true;
+        }
+        if (f.ready.load(std::memory_order_relaxed))
+        {
+            job = {*it, f.nextCell++};
+            return true;
+        }
+        ++it;  // Being built by another helper
+    }
+    return false;
+}
+
 // Start non-main threads.
 // Will be invoked by main thread after it has started searching.
 void ThreadPool::start_searching() {

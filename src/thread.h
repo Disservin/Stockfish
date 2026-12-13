@@ -110,8 +110,11 @@ class Thread {
 };
 
 
-// One live PV decision. The owner supplies the path and window. A helper
-// builds the rows and columns, then publishes them together via ready.
+// One live decision of some worker: a PV node of the main worker or an
+// expected ALL node of any worker. The owner supplies the path and window.
+// A helper builds the rows and columns, then publishes them together via
+// ready. Each (column, row) cell is claimed separately, so several workers
+// can cooperate on a single widely applicable reply.
 struct ReplyFamily {
     struct Row {
         Move move, prior;
@@ -122,16 +125,35 @@ struct ReplyFamily {
         // Score from the original player's perspective after move + reply.
         // VALUE_NONE means unknown. A fail high defeats only this reply.
         std::array<std::atomic<Value>, MAX_MOVES> scores;
+        // Branching strategy shared by every worker testing this reply:
+        // the opponent's defense on a row -> the continuation that refuted it.
+        std::array<std::atomic<u32>, 64> continuations;
+
+        Move continuation(Move defense) const {
+            u32 e = continuations[defense.raw() & 63].load(std::memory_order_relaxed);
+            return (e >> 16) == defense.raw() ? Move(u16(e & 0xFFFF)) : Move::none();
+        }
+        void record(Move defense, Move cont) {
+            continuations[defense.raw() & 63].store(u32(defense.raw()) << 16 | cont.raw(),
+                                                    std::memory_order_relaxed);
+        }
+    };
+    struct Cell {
+        u16 column, row;
     };
 
     std::vector<Move>  prefix, allowed;
     Move               first;
     Depth              depth, rootDepth;
     Value              threshold;
-    bool               seekMate;
-    std::atomic<bool>  ready{false}, cancelled{false};
+    bool               seekMate, pv;
+    std::atomic<bool>  ready{false}, cancelled{false}, retired{false};
     std::vector<Row>   rows;
     std::deque<Column> columns;
+    // Claim order, written before ready. Guarded by ThreadPool::replyMutex.
+    std::vector<Cell> cells;
+    usize             nextCell = 0;
+    bool              building = false;
 
     Move refutation(usize row) const {
         for (const auto& c : columns)
@@ -216,15 +238,21 @@ class ThreadPool {
 
    private:
     friend class Search::Worker;
+    static constexpr usize BuildJob = ~usize(0);
     struct ReplyJob {
         std::shared_ptr<ReplyFamily> family;
-        usize                        column;
+        usize                        cell;
     };
+    bool claim_reply_job(ReplyJob&);
+
     std::mutex              replyMutex;
     std::condition_variable replyReady;
-    std::deque<ReplyJob>    replyJobs;
-    // Main thread only. In-flight jobs keep old families alive.
-    std::array<ReplyFamily*, MAX_PLY> families{};
+    // Families with unclaimed work. PV families first, then the others
+    // in creation order. Exhausted, retired and cancelled ones are dropped
+    // lazily by claim_reply_job().
+    std::deque<std::shared_ptr<ReplyFamily>> replyJobs;
+    // Helpers waiting for work. Producers create work only when one waits.
+    std::atomic<int> idleHelpers{0};
 
     std::vector<std::unique_ptr<Thread>> threads;
     std::vector<NumaIndex>               boundThreadToNumaNode;

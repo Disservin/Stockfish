@@ -33,7 +33,6 @@
 #include <memory>
 #include <ratio>
 #include <string>
-#include <type_traits>
 #include <utility>
 
 #include "bitboard.h"
@@ -255,8 +254,10 @@ void Search::Worker::start_searching() {
 
     if (threads.size() > 1)
     {
-        std::lock_guard lock(threads.replyMutex);
-        threads.replyJobs.clear();
+        {
+            std::lock_guard lock(threads.replyMutex);
+            threads.replyJobs.clear();
+        }
         threads.replyReady.notify_all();
     }
 
@@ -288,9 +289,15 @@ void Search::Worker::start_searching() {
     main_manager()->updates.onBestmove(bestmove, ponder);
 }
 
-// Scope cancellation to the PV node, including aspiration retries, early
-// cutoffs and PV changes. Only the main worker reads the active path.
+// End a family's lifetime when the node that owns it returns, on every path.
+// A PV family is retired: no new cells are handed out, but cells already in
+// flight finish and leave their results in the TT for aspiration retries and
+// later iterations, which revisit the same PV. A family of a non-PV node has
+// no consumer once its owner returns, so it is cancelled outright.
 namespace {
+// Minimum depth at which a non-PV node publishes strategy work.
+constexpr Depth ProducerDepth = 6;
+
 struct ReplyScope {
     std::shared_ptr<ReplyFamily> family;
     ReplyFamily**                slot = nullptr;
@@ -298,23 +305,16 @@ struct ReplyScope {
         if (slot)
             *slot = nullptr;
         if (family)
-            family->cancelled.store(true, std::memory_order_relaxed);
+            (family->pv ? family->retired : family->cancelled)
+              .store(true, std::memory_order_relaxed);
     }
 };
 }
 
 std::shared_ptr<ReplyFamily>
-Search::Worker::prepare_replies(Stack* ss, Move first, Depth depth, Value alpha) {
+Search::Worker::prepare_replies(Stack* ss, Move first, Depth depth, Value alpha, bool pv) {
     // UCI searchmoves may contain duplicates, unlike a generated move list.
     if (!ss->ply && pvLast - pvIdx > MAX_MOVES)
-        return {};
-
-    // Don't stall a PV node to schedule speculative work. Avoid creating
-    // short-lived families when helpers still have a backlog to process.
-    std::unique_lock lock(threads.replyMutex, std::defer_lock);
-    if (!ss->ply)
-        lock.lock();
-    else if (!lock.try_lock() || !threads.replyJobs.empty())
         return {};
 
     auto f = std::make_shared<ReplyFamily>();
@@ -332,15 +332,26 @@ Search::Worker::prepare_replies(Stack* ss, Move first, Depth depth, Value alpha)
     f->rootDepth = rootDepth;
     f->threshold = alpha;
     f->seekMate  = seekMate;
-    threads.replyJobs.push_front({f, 0});
-    lock.unlock();
+    f->pv        = pv;
+    {
+        std::lock_guard lock(threads.replyMutex);
+        if (threads.stop)
+            return {};
+        // Decisions closer to the root PV come first. Other families are
+        // served oldest first: those are the shallower, larger subtrees.
+        if (pv)
+            threads.replyJobs.push_front(f);
+        else
+            threads.replyJobs.push_back(f);
+    }
     threads.replyReady.notify_one();
     return f;
 }
 
-// Discover repeated replies off the main thread. The first helper takes
-// the most frequent reply and offers the remaining columns to its peers.
-bool Search::Worker::build_replies(const std::shared_ptr<ReplyFamily>& family) {
+// Discover repeated replies off the owner's thread. The rows are the
+// owner's moves, the columns the replies the TT suggests for them, most
+// frequent first. Every cell then becomes claimable by any helper.
+void Search::Worker::build_replies(const std::shared_ptr<ReplyFamily>& family) {
     auto&                             f = *family;
     std::vector<std::pair<Move, int>> seeds;
     auto                              add = [&](Move m) {
@@ -369,32 +380,39 @@ bool Search::Worker::build_replies(const std::shared_ptr<ReplyFamily>& family) {
         for (Move m : MoveList<ALL>(rootPos))
             add(m);
 
-    if (f.rows.size() < 2 || seeds.empty() || stopped())
-        return false;
-
-    std::stable_sort(seeds.begin(), seeds.end(),
-                     [](auto& a, auto& b) { return a.second > b.second; });
-    for (auto seed : seeds)
+    if (f.rows.size() >= 2 && !stopped())
     {
-        auto& c = f.columns.emplace_back();
-        c.reply = seed.first;
-        for (usize i = 0; i < f.rows.size(); ++i)
-            c.scores[i].store(VALUE_NONE, std::memory_order_relaxed);
-    }
-    f.ready.store(true, std::memory_order_release);
-    if (f.columns.size() > 1)
-    {
+        std::stable_sort(seeds.begin(), seeds.end(),
+                         [](auto& a, auto& b) { return a.second > b.second; });
+        for (auto seed : seeds)
         {
-            std::lock_guard lock(threads.replyMutex);
-            if (stopped())
-                return false;
-            // Keep a single queue entry per family. A worker claims one
-            // column at a time, so cancellation also drops the whole tail.
-            threads.replyJobs.push_back({family, 1});
+            auto& c = f.columns.emplace_back();
+            c.reply = seed.first;
+            for (usize i = 0; i < f.rows.size(); ++i)
+                c.scores[i].store(VALUE_NONE, std::memory_order_relaxed);
+            for (auto& e : c.continuations)
+                e.store(0, std::memory_order_relaxed);
         }
-        threads.replyReady.notify_one();
     }
-    return true;
+
+    // Test the boards which actually suggested a reply first. The owner
+    // searches its first move itself.
+    std::vector<ReplyFamily::Cell> cells;
+    for (usize c = 0; c < f.columns.size(); ++c)
+        for (bool prior : {true, false})
+            for (usize i = 0; i < f.rows.size(); ++i)
+                if (f.rows[i].move != f.first && (f.rows[i].prior == f.columns[c].reply) == prior)
+                    cells.push_back({u16(c), u16(i)});
+
+    usize wake;
+    {
+        std::lock_guard lock(threads.replyMutex);
+        f.cells = std::move(cells);
+        f.ready.store(true, std::memory_order_release);
+        wake = std::min<usize>(f.cells.size(), threads.idleHelpers.load());
+    }
+    while (wake--)
+        threads.replyReady.notify_one();
 }
 
 bool Search::Worker::stopped() const {
@@ -402,89 +420,108 @@ bool Search::Worker::stopped() const {
         || (activeFamily && activeFamily->cancelled.load(std::memory_order_relaxed));
 }
 
+// Helpers never search the root. They claim strategy work from any worker,
+// and while searching it may publish further work of their own. The search
+// stack and the replayed path persist while consecutive claims come from
+// the same family.
 void Search::Worker::search_replies() {
+    Stack  stack[MAX_PLY + 10];
+    Stack* ss = stack + 7;
+
+    std::shared_ptr<ReplyFamily> applied;  // The family whose path is on the board
+
+    auto initFrame = [&] {
+        ss->inCheck = bool(rootPos.checkers());
+        ss->staticEval =
+          ss->inCheck
+            ? (ss - 2)->staticEval
+            : to_corrected_static_eval(evaluate(rootPos), correction_value(*this, rootPos, ss));
+        // Replayed moves have no move-picker rank.
+        ss->moveCount = 0;
+    };
+    auto push = [&](Move m) {
+        do_move(rootPos, m, rootPos.gives_check(m), rootPos.capture_stage(m), *ss);
+        ++ss;
+    };
+    auto unwind = [&] {
+        if (applied)
+            for (usize i = applied->prefix.size(); i; --i)
+                undo_move(rootPos, (--ss)->currentMove);
+        applied.reset();
+    };
+
     while (true)
     {
         ThreadPool::ReplyJob job;
         {
             std::unique_lock lock(threads.replyMutex);
-            threads.replyReady.wait(lock,
-                                    [&] { return threads.stop || !threads.replyJobs.empty(); });
+            if (!threads.stop && !threads.claim_reply_job(job))
+            {
+                threads.idleHelpers.fetch_add(1, std::memory_order_relaxed);
+                threads.replyReady.wait(
+                  lock, [&] { return threads.stop || threads.claim_reply_job(job); });
+                threads.idleHelpers.fetch_sub(1, std::memory_order_relaxed);
+            }
             if (threads.stop)
+            {
+                lock.unlock();
+                unwind();
                 return;
-            auto& next = threads.replyJobs.front();
-            job        = next;
-            if (!next.column || next.family->cancelled
-                || ++next.column == next.family->columns.size())
-                threads.replyJobs.pop_front();
-            bool more = !threads.replyJobs.empty();
-            lock.unlock();
-            if (more)
-                threads.replyReady.notify_one();
+            }
         }
         auto& f = *job.family;
-        if (f.cancelled)
-            continue;
-        activeFamily               = &f;
-        rootDepth                  = f.rootDepth;
-        seekMate                   = f.seekMate;
-        Stack  stack[MAX_PLY + 10] = {};
-        Stack* ss                  = stack + 7;
-        for (int i = -7; i <= MAX_PLY + 2; ++i)
+
+        if (applied != job.family)
         {
-            ss[i].ply                           = i;
-            ss[i].staticEval                    = VALUE_NONE;
-            ss[i].continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
-            ss[i].continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
-        }
-        auto initFrame = [&] {
-            ss->inCheck = bool(rootPos.checkers());
-            ss->staticEval =
-              ss->inCheck
-                ? (ss - 2)->staticEval
-                : to_corrected_static_eval(evaluate(rootPos), correction_value(*this, rootPos, ss));
-            // Replayed moves have no move-picker rank.
-            ss->moveCount = 0;
-        };
-        auto push = [&](Move m) {
-            do_move(rootPos, m, rootPos.gives_check(m), rootPos.capture_stage(m), *ss);
-            ++ss;
-        };
-        for (Move m : f.prefix)
-        {
-            initFrame();
-            push(m);
+            unwind();
+            std::memset(stack, 0, sizeof(stack));
+            for (int i = -7; i <= MAX_PLY + 2; ++i)
+            {
+                ss[i].ply                           = i;
+                ss[i].staticEval                    = VALUE_NONE;
+                ss[i].continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
+                ss[i].continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
+            }
+            for (Move m : f.prefix)
+            {
+                initFrame();
+                push(m);
+            }
+            initFrame();  // All rows start on this board.
+            applied = job.family;
         }
 
-        if (job.column || build_replies(job.family))
+        activeFamily = &f;
+        rootDepth    = f.rootDepth;
+        seekMate     = f.seekMate;
+
+        if (job.cell == ThreadPool::BuildJob)
+            build_replies(job.family);
+        else if (!stopped())
         {
-            auto& column = f.columns[job.column];
-            initFrame();  // All rows start on this board.
-            defensePly = ss->ply + 3;
-            continuations.clear();
-            // Test the boards which actually suggested this reply first.
-            for (bool prior : {true, false})
-                for (usize i = 0; i < f.rows.size() && !stopped(); ++i)
+            auto [ci, ri]     = f.cells[job.cell];
+            const auto& row   = f.rows[ri];
+            auto&       column = f.columns[ci];
+            if (!f.refutation(ri))
+            {
+                activeColumn  = ci;
+                defensePly    = ss->ply + 3;
+                ss->moveCount = 0;
+                push(row.move);
+                if (rootPos.legal(column.reply) && !rootPos.is_draw(ss->ply))
                 {
-                    const auto& row = f.rows[i];
-                    if ((row.prior == column.reply) != prior || f.refutation(i))
-                        continue;
-                    push(row.move);
-                    if (rootPos.legal(column.reply) && !rootPos.is_draw(ss->ply))
-                    {
-                        initFrame();
-                        push(column.reply);
-                        Value v =
-                          search<NonPV>(rootPos, ss, f.threshold, f.threshold + 1, f.depth, false);
-                        undo_move(rootPos, (--ss)->currentMove);
-                        if (!stopped() && !is_decisive(v))
-                            column.scores[i].store(v, std::memory_order_relaxed);
-                    }
+                    initFrame();
+                    push(column.reply);
+                    Value v =
+                      search<NonPV>(rootPos, ss, f.threshold, f.threshold + 1, f.depth, false);
                     undo_move(rootPos, (--ss)->currentMove);
+                    if (!stopped() && !is_decisive(v))
+                        column.scores[ri].store(v, std::memory_order_relaxed);
                 }
+                undo_move(rootPos, (--ss)->currentMove);
+                defensePly = -1;
+            }
         }
-        for (usize i = f.prefix.size(); i; --i)
-            undo_move(rootPos, (--ss)->currentMove);
         activeFamily = nullptr;
     }
 }
@@ -1379,14 +1416,14 @@ moves_loop:  // When in check, search starts here
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
 
 
-    // A column belongs to the exact parent on the active PV stack.
+    // A column belongs to the exact parent on this worker's own stack.
     // Keep the TT move first when one is available.
     Move               preferred = ttData.move;
     const ReplyFamily* parent    = nullptr;
     usize              row       = 0;
-    if (!PvNode && !excludedMove && is_mainthread() && threads.size() > 1)
+    if (!PvNode && !excludedMove && threads.size() > 1)
     {
-        auto* f = threads.families[ss->ply - 1];
+        auto* f = families[ss->ply - 1];
         if (f && f->ready.load(std::memory_order_acquire))
             for (; row < f->rows.size(); ++row)
                 if (f->rows[row].key == posKey && f->rows[row].move == (ss - 1)->currentMove)
@@ -1414,12 +1451,9 @@ moves_loop:  // When in check, search starts here
     // Reuse a branching strategy across the rows of this column. The
     // opponent may choose a different defense on every board. MovePicker
     // checks legality again, and search verifies the continuation afresh.
+    // The table is shared by all workers testing the same column.
     if (!PvNode && ss->ply == defensePly && !preferred && !excludedMove)
-    {
-        auto it = continuations.find((ss - 1)->currentMove);
-        if (it != continuations.end())
-            preferred = it->second;
-    }
+        preferred = activeFamily->columns[activeColumn].continuation((ss - 1)->currentMove);
     MovePicker mp(pos, preferred, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
                   &sharedHistory, ss->ply);
 
@@ -1427,10 +1461,9 @@ moves_loop:  // When in check, search starts here
 
     int moveCount = 0;
 
-    // Only PV nodes own families. End their lifetime on every return path.
-    struct EmptyScope { };
-    [[maybe_unused]] std::conditional_t<PvNode, ReplyScope, EmptyScope> scope;
-    Move                                                                promoted = Move::none();
+    // PV nodes and deep expected ALL nodes own families.
+    ReplyScope scope;
+    Move       promoted = Move::none();
 
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -1459,13 +1492,19 @@ moves_loop:  // When in check, search starts here
         if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
             continue;
 
-        if constexpr (PvNode)
-            if (!moveCount && threads.size() > 1 && depth > 2 && !is_decisive(alpha)
-                && (rootNode || ttData.move) && ss->ply + 2 < MAX_PLY)
+        // Publish work only when a helper is waiting for it, except at the
+        // root. Off the PV, only an expected ALL node has a plausible
+        // consumer: its owner must refute every move, and a refutation
+        // shared by many of them is exactly what a column tests.
+        if (!moveCount && threads.size() > 1 && !is_decisive(alpha) && ss->ply + 2 < MAX_PLY
+            && (rootNode
+                || (ttData.move && !excludedMove
+                    && (PvNode ? depth > 2 : allNode && depth >= ProducerDepth)
+                    && threads.idleHelpers.load(std::memory_order_relaxed) > 0)))
+            if ((scope.family = prepare_replies(ss, move, depth, alpha, PvNode)))
             {
-                scope.family = prepare_replies(ss, move, depth, alpha);
-                scope.slot   = &threads.families[ss->ply];
-                *scope.slot  = scope.family.get();
+                scope.slot  = &families[ss->ply];
+                *scope.slot = scope.family.get();
             }
 
         ss->moveCount = ++moveCount;
@@ -1886,7 +1925,7 @@ moves_loop:  // When in check, search starts here
                 {
                     if (!PvNode && ss->ply == defensePly && !excludedMove
                         && (ss - 1)->currentMove.is_ok())
-                        continuations[(ss - 1)->currentMove] = move;
+                        activeFamily->columns[activeColumn].record((ss - 1)->currentMove, move);
 
                     // (*Scaler) Infrequent and small updates scale well
                     ss->cutoffCnt += (extension < 2) || PvNode;
