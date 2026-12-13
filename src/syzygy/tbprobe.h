@@ -53,6 +53,11 @@ class Tablebases {
         bool useRule50   = false;
         int  probeDepth  = 0;
         int  cardinality = 0;
+
+        // Set when DTZ ranks a decisive root and the search does not probe: WDL is
+        // then only used to skip moves of the winning side that throw away the win.
+        int  pruneCardinality = 0;
+        bool rootSideWins     = false;
     };
     struct Inventory {
         int wdl = 0, dtz = 0, cardinality = 0;

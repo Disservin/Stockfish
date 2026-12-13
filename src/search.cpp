@@ -1183,6 +1183,21 @@ moves_loop:  // When in check, search starts here
 
     value = bestValue;
 
+    // If the root is a decisive TB position ranked by DTZ, the search does not probe
+    // tables. Still, at nodes where the winning side to move is winning according to
+    // WDL, skip moves that throw away the win. Unlike TB scores, this never stops
+    // the search from proving a mate. A winning WDL value guarantees that at least
+    // one move keeps the win, independently of the rule50 counter.
+    const int tbDrawScore = tbConfig.useRule50 ? 1 : 0;
+    bool      tbPrune     = false;
+    if (!rootNode && tbConfig.pruneCardinality
+        && (pos.side_to_move() == rootPos.side_to_move()) == tbConfig.rootSideWins
+        && pos.count<ALL_PIECES>() <= tbConfig.pruneCardinality && !pos.can_castle(ANY_CASTLING))
+    {
+        auto result = tablebases.probe_wdl(pos);
+        tbPrune     = result && result.score > tbDrawScore;
+    }
+
     int moveCount = 0;
 
     // Step 14. Loop through all legal moves until no moves remain
@@ -1199,6 +1214,17 @@ moves_loop:  // When in check, search starts here
         // searched and those of lower "TB rank" if we are in a TB root position.
         if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
             continue;
+
+        // Skip moves of the winning side that do not keep the TB win
+        if (tbPrune)
+        {
+            pos.do_move(move);
+            auto result = tablebases.probe_wdl(pos);
+            pos.undo_move(move);
+
+            if (result && result.score >= -tbDrawScore)
+                continue;
+        }
 
         ss->moveCount = ++moveCount;
 

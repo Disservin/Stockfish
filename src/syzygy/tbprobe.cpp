@@ -395,6 +395,13 @@ Tablebases::Config Tablebases::rank_root_moves(const OptionsMap&            opti
     config.rootInTB = true;
     std::stable_sort(moves.begin(), moves.end(),
                      [](const auto& a, const auto& b) { return a.tbRank > b.tbRank; });
+    // With a decisive root ranked by DTZ, keep WDL to prune non-winning
+    // moves of the winning side during search.
+    if (dtz && is_decisive(moves.front().tbScore))
+    {
+        config.pruneCardinality = config.cardinality;
+        config.rootSideWins     = moves.front().tbScore > 0;
+    }
     // Only a winning WDL fallback still needs interior probes to make progress.
     if (dtz || moves.front().tbScore <= 0)
         config.cardinality = 0;
