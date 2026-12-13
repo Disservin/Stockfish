@@ -1630,6 +1630,17 @@ moves_loop:  // When in check, search starts here
             if (value + inc > alpha)
             {
                 bestMove = move;
+                if (seekMate && givesCheck && value == mate_in(ss->ply + 1))
+                    ss->mateThreat = move;
+
+                // Remember only the attacking moves. The defender may have
+                // different replies when this line is tried again.
+                if (seekMate && givesCheck && value == mate_in(ss->ply + 3)
+                    && ss->ply + 3 < MAX_PLY && (ss + 2)->mateThreat)
+                {
+                    ss->mateSetup  = move;
+                    ss->mateFinish = (ss + 2)->mateThreat;
+                }
 
                 // Update PV even in fail-high case
                 if (PvNode && !rootNode)
@@ -1816,6 +1827,55 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         && (ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER)))
         return ttData.value;
 
+    // A mating reply from another position at this ply can refute a
+    // different defence even when the reply is quiet. Verify it from scratch.
+    if (seekMate && ss->mateThreat && pos.legal(ss->mateThreat)
+        && pos.gives_check(ss->mateThreat))
+    {
+        ++nodes;
+        pos.do_move(ss->mateThreat);
+        bool mate = !MoveList<ALL>(pos).size();
+        pos.undo_move(ss->mateThreat);
+        if (mate)
+        {
+            if (PvNode)
+                ss->pv->update(ss->mateThreat, nullptr);
+            return mate_in(ss->ply + 1);
+        }
+    }
+
+    // A verified two-move win gives a lower bound only. Recheck every
+    // defence, including draws, before using that bound for a cutoff.
+    if (!PvNode && seekMate && ss->mateSetup && ss->ply + 3 < MAX_PLY
+        && beta <= mate_in(ss->ply + 3) && beta > VALUE_TB
+        && pos.legal(ss->mateSetup) && pos.gives_check(ss->mateSetup))
+    {
+        ++nodes;
+        pos.do_move(ss->mateSetup);
+        MoveList<ALL> replies(pos);
+        bool proven = !pos.is_draw(ss->ply + 1) && replies.size() <= 4;
+        for (Move reply : replies)
+        {
+            if (!proven)
+                break;
+            ++nodes;
+            pos.do_move(reply);
+            proven = !pos.is_draw(ss->ply + 2) && pos.legal(ss->mateFinish)
+                  && pos.gives_check(ss->mateFinish);
+            if (proven)
+            {
+                ++nodes;
+                pos.do_move(ss->mateFinish);
+                proven = !MoveList<ALL>(pos).size();
+                pos.undo_move(ss->mateFinish);
+            }
+            pos.undo_move(reply);
+        }
+        pos.undo_move(ss->mateSetup);
+        if (proven)
+            return mate_in(ss->ply + (replies.size() ? 3 : 1));
+    }
+
     // Step 4. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
     if (ss->inCheck)
@@ -1938,6 +1998,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             if (value > alpha)
             {
                 bestMove = move;
+                if (seekMate && givesCheck && value == mate_in(ss->ply + 1))
+                    ss->mateThreat = move;
 
                 // Update pv even in fail-high case
                 if (PvNode)
