@@ -200,6 +200,8 @@ void Search::Worker::start_searching() {
 
     accumulatorStack.reset();
 
+    completedRoot.store(0, std::memory_order_relaxed);
+
     // Non-main threads go directly to iterative_deepening()
     if (!is_mainthread())
     {
@@ -275,6 +277,45 @@ void Search::Worker::start_searching() {
     main_manager()->updates.onBestmove(bestmove, ponder);
 }
 
+// The vote of get_best_thread() over the threads' last completed iterations,
+// taken while they are still searching.
+// agreement is the fraction of threads, among those whose last completed
+// depth is close to the main thread's, that chose the voted move.
+Move Search::Worker::live_vote(double& agreement) const {
+    struct Snapshot {
+        Move  move;
+        Value score;
+        Depth depth;
+    };
+    std::vector<Snapshot> snaps;
+    Value                 minScore = VALUE_INFINITE;
+    for (auto&& th : threads)
+    {
+        u64 s = th->worker->completedRoot.load(std::memory_order_relaxed);
+        if (!s)
+            continue;
+        snaps.push_back({Move(u16(s)), Value(i16(u16(s >> 32))), Depth(s >> 48)});
+        minScore = std::min(minScore, snaps.back().score);
+    }
+    Move best     = rootMoves[0].pv[0];
+    i64  bestVote = -1;
+    for (const auto& a : snaps)
+    {
+        i64 vote = 0;
+        for (const auto& b : snaps)
+            if (b.move == a.move)
+                vote += b.score - minScore + 14;
+        if (vote > bestVote)
+            bestVote = vote, best = a.move;
+    }
+    int peers = 0, agree = 0;
+    for (const auto& a : snaps)
+        if (a.depth >= rootDepth - 2)
+            ++peers, agree += a.move == best;
+    agreement = peers ? double(agree) / peers : 1.0;
+    return best;
+}
+
 // Main iterative deepening loop. It calls search() repeatedly with increasing
 // depth until the allocated thinking time has been consumed, the user stops
 // the search, or the maximum search depth is reached.
@@ -285,7 +326,9 @@ bool Search::Worker::iterative_deepening() {
     PVMoves pv;
 
     RootPVMoves lastBestMovePV;
-    Depth       lastBestMoveDepth = 0;
+    Depth       lastPlayedDepth   = 0;
+    Move        lastPlayed        = Move::none();
+    double      agreement         = 1.0;
     Value       lastBestMoveScore = -VALUE_INFINITE;
 
     Value  alpha, beta, bestValue;
@@ -548,8 +591,20 @@ bool Search::Worker::iterative_deepening() {
 
         if (!threads.stop)
         {
-            if (lastBestMovePV.empty() || lastBestMovePV[0] != rootMoves[0].pv[0])
-                lastBestMoveDepth = rootDepth;
+            completedRoot.store(u64(u32(rootDepth)) << 48 | u64(u16(rootMoves[0].score)) << 32
+                                  | rootMoves[0].pv[0].raw(),
+                                std::memory_order_relaxed);
+
+            // With several threads the move played is the vote of all of
+            // them, not the main thread's own choice. Measure the stability
+            // of the move that will actually be played.
+            Move played = rootMoves[0].pv[0];
+            if (mainThread && threads.size() > 1)
+                played = live_vote(agreement);
+            if (lastPlayed != played)
+                lastPlayedDepth = rootDepth;
+            lastPlayed = played;
+
 
             // Do not replace (shorter) mate scores from a previous iteration
             if (!forgottenMate)
@@ -610,7 +665,7 @@ bool Search::Worker::iterative_deepening() {
 
             // If the bestMove is stable over several iterations, reduce time accordingly
             timeReduction = std::clamp(
-              interpolate(double(rootDepth - lastBestMoveDepth), 4.96, 18.79, 0.639, 1.712), 0.629,
+              interpolate(double(rootDepth - lastPlayedDepth), 4.96, 18.79, 0.639, 1.712), 0.629,
               1.544);
 
             double reduction =
@@ -629,8 +684,13 @@ bool Search::Worker::iterative_deepening() {
             double highBestMoveEffort = std::clamp(
               interpolate(i64(nodesEffort), i64(75800), i64(104510), 0.969, 0.714), 0.693, 0.838);
 
+            // Disagreement between independent searches is an uncertainty
+            // estimate, like the variance of an ensemble: save time when all
+            // threads agree on the move, spend it when they split.
+            double consensus = threads.size() > 1 ? 1.35 - 0.6 * agreement : 1.0;
+
             double totalTime = mainThread->tm.optimum() * fallingEval * reduction
-                             * bestMoveInstability * highBestMoveEffort;
+                             * bestMoveInstability * highBestMoveEffort * consensus;
 
             if (rootMoves.size() == 1)
                 // Cap used time to 0.5s for a better viewer experience

@@ -344,6 +344,7 @@ class Worker {
 
    private:
     bool iterative_deepening();
+    Move live_vote(double& agreement) const;
 
     void
     do_move(Position& pos, const Move move, const bool givesCheck, const bool capture, Stack& ss);
@@ -377,7 +378,10 @@ class Worker {
 
     usize              pvIdx, pvLast;
     RelaxedAtomic<u64> nodes, tbHits, bestMoveChanges;
-    int                selDepth, nmpMinPly;
+    // Snapshot of the last completed iteration, readable by the main thread
+    // while this worker is still searching: packed (depth, score, move).
+    std::atomic<u64> completedRoot{0};
+    int              selDepth, nmpMinPly;
 
     Position  rootPos;
     RootMoves rootMoves;
