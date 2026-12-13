@@ -243,6 +243,37 @@ class TestInteractive(metaclass=OrderedClassMembers):
     def test_set_threads_option(self):
         self.stockfish.send_command(f"setoption name Threads value {get_threads()}")
 
+    def test_parallel_reply_lifetime(self):
+        # Stop with live work, then reuse the same board with disjoint root
+        # moves. Neither stale replies nor promoted moves may escape searchmoves.
+        sf = self.stockfish
+        sf.send_command("setoption name Threads value 4")
+        sf.send_command("ucinewgame")
+        sf.send_command("position startpos")
+        sf.send_command("go infinite searchmoves e2e4 d2d4 g1f3")
+        sf.starts_with("info depth 6 ")
+        sf.send_command("stop")
+        sf.starts_with("bestmove ")
+
+        sf.send_command("setoption name MultiPV value 3")
+        sf.send_command("position startpos")
+        allowed = {"c2c4", "b1c3", "g2g3"}
+        sf.send_command("go depth 7 searchmoves c2c4 b1c3 g2g3")
+        moves = set()
+
+        def verify(line):
+            if line.startswith("info depth 7 ") and " pv " in line:
+                moves.add(line.split(" pv ")[1].split()[0])
+            if line.startswith("bestmove "):
+                assert line.split()[1] in allowed, line
+                assert moves == allowed, moves
+                return True
+            return False
+
+        sf.check_output(verify)
+        sf.send_command("setoption name MultiPV value 1")
+        sf.send_command(f"setoption name Threads value {get_threads()}")
+
     def test_ucinewgame_and_startpos_nodes_1000(self):
         self.stockfish.send_command("ucinewgame")
         self.stockfish.send_command("position startpos")

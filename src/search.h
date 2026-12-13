@@ -53,6 +53,7 @@ enum NodeType {
 
 class TranspositionTable;
 class ThreadPool;
+struct ReplyFamily;
 class OptionsMap;
 
 namespace Eval::NNUE {
@@ -339,20 +340,23 @@ class Worker {
     CapturePieceToHistory         captureHistory;
     ContinuationCorrectionHistory continuationCorrectionHistory;
 
-    TTMoveHistory    ttMoveHistory;
-    SharedHistories& sharedHistory;
+    TTMoveHistory                    ttMoveHistory;
+    SharedHistories&                 poolHistory;
+    std::unique_ptr<SharedHistories> ownerHistory;
+    SharedHistories&                 sharedHistory;
     ContinuationHistory (&continuationHistory)[2][2];
 
    private:
     // Private to a helper while testing one reply across a family.
-    int defensePly = -1;
+    int                                            defensePly = -1;
     std::unordered_map<Move, Move, Move::MoveHash> continuations;
 
-    bool iterative_deepening();
-    void prepare_replies(Value score);
+    bool               iterative_deepening();
+    const ReplyFamily* activeFamily = nullptr;
+    bool               stopped() const;
+    std::shared_ptr<ReplyFamily> prepare_replies(Stack*, Move, Depth, Value);
+    bool build_replies(const std::shared_ptr<ReplyFamily>&);
     void search_replies();
-    void clear_replies();
-    Move covered_reply(Key key, int ply) const;
 
     void
     do_move(Position& pos, const Move move, const bool givesCheck, const bool capture, Stack& ss);

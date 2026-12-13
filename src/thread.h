@@ -110,31 +110,52 @@ class Thread {
 };
 
 
-// A row is a deviation from the previous PV. Each column tests a single
-// reply across those rows. Only the coverage bits change after publication.
+// One live PV decision. The owner supplies the path and window. A helper
+// builds the rows and columns, then publishes them together via ready.
 struct ReplyFamily {
-    Search::RootPVMoves prefix;
-    std::vector<Move>   moves;
-    std::vector<Key>    keys;
-    Depth               depth;
-    Value               threshold;
-    bool                seekMate;
-    std::atomic<bool>   cancelled{false};
-
-    struct Column {
-        Move                                                reply;
-        std::array<std::atomic<u64>, (MAX_MOVES + 63) / 64> coverage{};
-
-        bool covers(usize row) const {
-            return coverage[row / 64].load(std::memory_order_relaxed) & (u64(1) << (row % 64));
-        }
+    struct Row {
+        Move move, prior;
+        Key  key;
     };
+    struct Column {
+        Move reply;
+        // Score from the original player's perspective after move + reply.
+        // VALUE_NONE means unknown. A fail high defeats only this reply.
+        std::array<std::atomic<Value>, MAX_MOVES> scores;
+    };
+
+    std::vector<Move>  prefix, allowed;
+    Move               first;
+    Depth              depth, rootDepth;
+    Value              threshold;
+    bool               seekMate;
+    std::atomic<bool>  ready{false}, cancelled{false};
+    std::vector<Row>   rows;
     std::deque<Column> columns;
 
     Move refutation(usize row) const {
-        for (const auto& column : columns)
-            if (column.covers(row))
-                return column.reply;
+        for (const auto& c : columns)
+        {
+            Value v = c.scores[row].load(std::memory_order_relaxed);
+            if (v != VALUE_NONE && v <= threshold)
+                return c.reply;
+        }
+        return Move::none();
+    }
+
+    // Only challenge an established reply, never promote an untested move.
+    Move challenger(Value alpha) const {
+        if (!ready.load(std::memory_order_acquire))
+            return Move::none();
+        for (usize i = 0; i < rows.size(); ++i)
+            for (const auto& c : columns)
+                if (rows[i].move != first && c.reply == rows[i].prior)
+                {
+                    Value v = c.scores[i].load(std::memory_order_relaxed);
+                    if (v != VALUE_NONE && v > threshold && v > alpha && !refutation(i))
+                        return rows[i].move;
+                    break;
+                }
         return Move::none();
     }
 };
@@ -203,7 +224,7 @@ class ThreadPool {
     std::condition_variable replyReady;
     std::deque<ReplyJob>    replyJobs;
     // Main thread only. In-flight jobs keep old families alive.
-    std::array<std::shared_ptr<ReplyFamily>, MAX_PLY> families;
+    std::array<ReplyFamily*, MAX_PLY> families{};
 
     std::vector<std::unique_ptr<Thread>> threads;
     std::vector<NumaIndex>               boundThreadToNumaNode;
