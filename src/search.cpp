@@ -213,9 +213,11 @@ void Search::Worker::start_searching() {
                 mainHistory[c][i] = mainHistory[c][i] * 720 / 1024;
     }
 
-    // Only the main worker searches the root.
+    // Only the main worker decides at the root. Helpers search strategy
+    // work, and the root only as a fallback.
     if (!is_mainthread())
     {
+        lazyDepth = lazySaved = 0;
         search_replies();
         return;
     }
@@ -343,6 +345,7 @@ Search::Worker::prepare_replies(Stack* ss, Move first, Depth depth, Value alpha,
             threads.replyJobs.push_front(f);
         else
             threads.replyJobs.push_back(f);
+        threads.workPending.store(true, std::memory_order_relaxed);
     }
     threads.replyReady.notify_one();
     return f;
@@ -364,7 +367,7 @@ void Search::Worker::build_replies(const std::shared_ptr<ReplyFamily>& family) {
         if (prior)
         {
             auto it = std::find_if(seeds.begin(), seeds.end(),
-                                   [&](auto& seed) { return seed.first == prior; });
+                                                                [&](auto& seed) { return seed.first == prior; });
             if (it == seeds.end())
                 seeds.emplace_back(prior, 1);
             else
@@ -409,6 +412,8 @@ void Search::Worker::build_replies(const std::shared_ptr<ReplyFamily>& family) {
         std::lock_guard lock(threads.replyMutex);
         f.cells = std::move(cells);
         f.ready.store(true, std::memory_order_release);
+        if (!f.cells.empty())
+            threads.workPending.store(true, std::memory_order_relaxed);
         wake = std::min<usize>(f.cells.size(), threads.idleHelpers.load());
     }
     while (wake--)
@@ -417,7 +422,92 @@ void Search::Worker::build_replies(const std::shared_ptr<ReplyFamily>& family) {
 
 bool Search::Worker::stopped() const {
     return threads.stop.load(std::memory_order_relaxed)
-        || (activeFamily && activeFamily->cancelled.load(std::memory_order_relaxed));
+        || (activeFamily && activeFamily->cancelled.load(std::memory_order_relaxed))
+        || (lazy && threads.workPending.load(std::memory_order_relaxed));
+}
+
+// Lazy SMP fallback: while no strategy work is available, a helper searches
+// the root like an ordinary Lazy SMP thread. Its results reach the main
+// worker only through the shared TT. Returns false once there is nothing
+// left to deepen, true otherwise.
+bool Search::Worker::lazy_search() {
+    Stack  stack[MAX_PLY + 10] = {};
+    Stack* ss                  = stack + 7;
+    for (int i = 7; i > 0; --i)
+    {
+        (ss - i)->continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
+        (ss - i)->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
+        (ss - i)->staticEval                    = VALUE_NONE;
+    }
+    for (int i = 0; i <= MAX_PLY + 2; ++i)
+        (ss + i)->ply = i;
+    PVMoves pv;
+    ss->pv = &pv;
+
+    lazy   = true;
+    pvIdx  = 0;
+    pvLast = rootMoves.size();
+    while (lazyDepth + 1 < MAX_PLY && !stopped() && !(limits.depth && lazyDepth >= limits.depth))
+    {
+        rootDepth = lazyDepth + 1;
+
+        // An interrupted iteration resumes at the same depth. Keep the
+        // scores of the last completed one as its reference.
+        if (lazySaved != rootDepth)
+        {
+            for (auto& rm : rootMoves)
+            {
+                rm.previousScore      = rm.score;
+                rm.previousPV         = rm.pv;
+                rm.previousScoreExact = &rm == &rootMoves[0];
+            }
+            lazySaved = rootDepth;
+        }
+        lastIterationIdxPV = rootMoves[0].previousPV;
+        selDepth           = 0;
+
+        int   seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
+        int   delta = 5 + threadIdx % 8 + std::abs(rootMoves[0].meanSquaredScore) / 11172;
+        Value avg   = rootMoves[0].averageScore;
+        Value alpha = std::max(avg - delta, -VALUE_INFINITE);
+        Value beta  = std::min(avg + delta, VALUE_INFINITE);
+        seekMate    = tbConfig.rootInTB
+                      ? is_decisive(rootMoves[0].tbScore)
+                      : rootMoves[0].previousScore != -VALUE_INFINITE
+                       && std::abs(rootMoves[0].previousScore) >= seekMateThreshold;
+
+        int failedHighCnt = 0;
+        while (true)
+        {
+            Value bestValue =
+              search<Root>(rootPos, ss, alpha, beta, std::max(1, rootDepth - failedHighCnt), false);
+            std::stable_sort(rootMoves.begin(), rootMoves.end());
+            if (stopped())
+                break;
+            if (bestValue <= alpha)
+            {
+                beta          = alpha;
+                alpha         = std::max(bestValue - delta, -VALUE_INFINITE);
+                failedHighCnt = 0;
+            }
+            else if (bestValue >= beta)
+            {
+                alpha = std::max(beta - delta, alpha);
+                beta  = std::min(bestValue + delta, VALUE_INFINITE);
+                ++failedHighCnt;
+            }
+            else
+                break;
+            delta += 49 * delta / 128;
+        }
+        if (stopped())
+            break;
+        lazyDepth = rootDepth;
+    }
+    // Work may already be taken by another helper, so decide by depth alone.
+    bool finished = lazyDepth + 1 >= MAX_PLY || (limits.depth && lazyDepth >= limits.depth);
+    lazy          = false;
+    return !finished;
 }
 
 // Helpers never search the root. They claim strategy work from any worker,
@@ -429,6 +519,7 @@ void Search::Worker::search_replies() {
     Stack* ss = stack + 7;
 
     std::shared_ptr<ReplyFamily> applied;  // The family whose path is on the board
+    bool                         lazyDone = false;
 
     auto initFrame = [&] {
         ss->inCheck = bool(rootPos.checkers());
@@ -455,11 +546,23 @@ void Search::Worker::search_replies() {
         ThreadPool::ReplyJob job;
         {
             std::unique_lock lock(threads.replyMutex);
-            if (!threads.stop && !threads.claim_reply_job(job))
+            bool             claimed = !threads.stop && threads.claim_reply_job(job);
+            if (!claimed && !threads.stop && !lazyDone)
+            {
+                lock.unlock();
+                unwind();
+                threads.idleHelpers.fetch_add(1, std::memory_order_relaxed);
+                lazyDone = !lazy_search();
+                threads.idleHelpers.fetch_sub(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (!claimed && !threads.stop)
             {
                 threads.idleHelpers.fetch_add(1, std::memory_order_relaxed);
+                threads.sleepingHelpers.fetch_add(1, std::memory_order_relaxed);
                 threads.replyReady.wait(
                   lock, [&] { return threads.stop || threads.claim_reply_job(job); });
+                threads.sleepingHelpers.fetch_sub(1, std::memory_order_relaxed);
                 threads.idleHelpers.fetch_sub(1, std::memory_order_relaxed);
             }
             if (threads.stop)
@@ -499,8 +602,8 @@ void Search::Worker::search_replies() {
             build_replies(job.family);
         else if (!stopped())
         {
-            auto [ci, ri]     = f.cells[job.cell];
-            const auto& row   = f.rows[ri];
+            auto [ci, ri]      = f.cells[job.cell];
+            const auto& row    = f.rows[ri];
             auto&       column = f.columns[ci];
             if (!f.refutation(ri))
             {
@@ -582,8 +685,7 @@ bool Search::Worker::iterative_deepening() {
     bool uciPvSent          = false;
 
     // Iterative deepening loop until requested to stop or the target depth is reached
-    while (rootDepth + 1 < MAX_PLY && !threads.stop
-           && !(limits.depth && rootDepth >= limits.depth))
+    while (rootDepth + 1 < MAX_PLY && !threads.stop && !(limits.depth && rootDepth >= limits.depth))
     {
         rootDepth++;
 
@@ -673,7 +775,7 @@ bool Search::Worker::iterative_deepening() {
                     beta  = alpha;
                     alpha = std::max(bestValue - delta, -VALUE_INFINITE);
 
-                    failedHighCnt = 0;
+                    failedHighCnt               = 0;
                     mainThread->stopOnPonderhit = false;
                 }
                 else if (bestValue >= beta)
@@ -1067,8 +1169,7 @@ Value Search::Worker::search(
     if (!rootNode)
     {
         // Step 2. Check for aborted search or immediate draw
-        if (stopped() || pos.is_draw(ss->ply)
-            || ss->ply >= MAX_PLY)
+        if (stopped() || pos.is_draw(ss->ply) || ss->ply >= MAX_PLY)
             return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : value_draw(nodes);
 
         // Step 3. Mate distance pruning. Even if we mate at the next move our score
@@ -1389,7 +1490,7 @@ Value Search::Worker::search(
 
             undo_move(pos, move);
 
-            if (activeFamily && stopped())
+            if ((activeFamily || lazy) && stopped())
                 return VALUE_ZERO;
             if (value >= probCutBeta)
             {
@@ -1492,15 +1593,20 @@ moves_loop:  // When in check, search starts here
         if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
             continue;
 
-        // Publish work only when a helper is waiting for it, except at the
-        // root. Off the PV, only an expected ALL node has a plausible
-        // consumer: its owner must refute every move, and a refutation
-        // shared by many of them is exactly what a column tests.
-        if (!moveCount && threads.size() > 1 && !is_decisive(alpha) && ss->ply + 2 < MAX_PLY
+        // Publish work only when a helper is available for it, except at the
+        // root. PV work may interrupt a helper's lazy root search. Off the
+        // PV, only an expected ALL node has a plausible consumer: its owner
+        // must refute every move, and a refutation shared by many of them is
+        // exactly what a column tests. Such work never interrupts a lazy
+        // search, it only wakes a sleeping helper.
+        if (!moveCount && !lazy && threads.size() > 1 && !is_decisive(alpha)
+            && ss->ply + 2 < MAX_PLY
             && (rootNode
                 || (ttData.move && !excludedMove
-                    && (PvNode ? depth > 2 : allNode && depth >= ProducerDepth)
-                    && threads.idleHelpers.load(std::memory_order_relaxed) > 0)))
+                    && (PvNode
+                          ? depth > 2 && threads.idleHelpers.load(std::memory_order_relaxed) > 0
+                          : allNode && depth >= ProducerDepth
+                              && threads.sleepingHelpers.load(std::memory_order_relaxed) > 0))))
             if ((scope.family = prepare_replies(ss, move, depth, alpha, PvNode)))
             {
                 scope.slot  = &families[ss->ply];
@@ -2217,7 +2323,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
         value = -qsearch<nodeType>(pos, ss + 1, -beta, -alpha);
         undo_move(pos, move);
-        if (activeFamily && stopped())
+        if ((activeFamily || lazy) && stopped())
             return VALUE_ZERO;
 
         assert(value > -VALUE_INFINITE && value < VALUE_INFINITE);

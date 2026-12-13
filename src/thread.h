@@ -251,8 +251,14 @@ class ThreadPool {
     // in creation order. Exhausted, retired and cancelled ones are dropped
     // lazily by claim_reply_job().
     std::deque<std::shared_ptr<ReplyFamily>> replyJobs;
-    // Helpers waiting for work. Producers create work only when one waits.
+    // Helpers without strategy work, sleeping or in their lazy root search.
+    // Producers create work only when one is available.
     std::atomic<int> idleHelpers{0};
+    // Helpers asleep: no strategy work and no lazy root search left.
+    std::atomic<int> sleepingHelpers{0};
+    // Set when claimable work may exist. A helper's lazy root search yields
+    // to it. Cleared under replyMutex when a claim finds nothing.
+    std::atomic<bool> workPending{false};
 
     std::vector<std::unique_ptr<Thread>> threads;
     std::vector<NumaIndex>               boundThreadToNumaNode;

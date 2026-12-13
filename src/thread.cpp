@@ -342,8 +342,7 @@ bool ThreadPool::claim_reply_job(ReplyJob& job) {
     for (auto it = replyJobs.begin(); it != replyJobs.end();)
     {
         auto& f = **it;
-        if (f.cancelled.load(std::memory_order_relaxed)
-            || f.retired.load(std::memory_order_relaxed)
+        if (f.cancelled.load(std::memory_order_relaxed) || f.retired.load(std::memory_order_relaxed)
             || (f.ready.load(std::memory_order_relaxed) && f.nextCell >= f.cells.size()))
         {
             it = replyJobs.erase(it);
@@ -362,6 +361,7 @@ bool ThreadPool::claim_reply_job(ReplyJob& job) {
         }
         ++it;  // Being built by another helper
     }
+    workPending.store(false, std::memory_order_relaxed);
     return false;
 }
 

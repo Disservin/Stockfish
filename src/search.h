@@ -355,11 +355,16 @@ class Worker {
     usize        activeColumn = 0;
     int          defensePly   = -1;
 
+    // Lazy SMP fallback of a helper with no strategy work.
+    bool  lazy      = false;
+    Depth lazyDepth = 0, lazySaved = 0;
+
     bool                         iterative_deepening();
     bool                         stopped() const;
     std::shared_ptr<ReplyFamily> prepare_replies(Stack*, Move, Depth, Value, bool pv);
     void                         build_replies(const std::shared_ptr<ReplyFamily>&);
     void                         search_replies();
+    bool                         lazy_search();
 
     void
     do_move(Position& pos, const Move move, const bool givesCheck, const bool capture, Stack& ss);
