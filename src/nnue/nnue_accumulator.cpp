@@ -490,14 +490,21 @@ class RowOffsets {
     explicit RowOffsets(const IndexList& list) :
         count(list.ssize()) {
         static_assert(sizeof(*list.begin()) == sizeof(u16) && Capacity % 8 == 0);
-        for (isize i = 0; i < count; i += 8)
+
+        // The compiler cannot tell that the stores leave the members alone
+        const isize n = count;
+
+        // Converting the first group unconditionally is harmless for an empty list
+        isize i = 0;
+        do
         {
             const __m128i indices =
               _mm_loadu_si128(reinterpret_cast<const __m128i*>(list.begin() + i));
             _mm256_storeu_si256(
               reinterpret_cast<__m256i*>(offsets + 1 + i),
               _mm256_mullo_epi32(_mm256_cvtepu16_epi32(indices), _mm256_set1_epi32(Dimensions)));
-        }
+            i += 8;
+        } while (i < n);
     }
 
     // The weight-table base already includes the tile offset. The order of the rows does
