@@ -71,6 +71,26 @@ inline int lmr_history(int history, int depth) {
     return int(i64(history) * Multipliers[std::min(depth, 16)] / Scale);
 }
 
+// Truncating division of n by d(depth), for |n| < 2^24 and divisors below 2^16. Rounding the
+// reciprocal up adds less than 2^-17 to the quotient, less than one remainder unit. Products
+// stay below 2^63 since every divisor is at least two.
+template<int Base, int Slope>
+inline int divide_by_depth_term(int n, int depth) {
+    constexpr int         Shift       = 40;
+    static constexpr auto Multipliers = [] {
+        std::array<i64, MAX_PLY + 1> table{};
+        for (int d = 1; d <= MAX_PLY; ++d)
+        {
+            const i64 divisor = Base + Slope * d;
+            table[d]          = ((i64(1) << Shift) + divisor - 1) / divisor;
+        }
+        return table;
+    }();
+    static_assert(Base + Slope >= 2 && Base + Slope * MAX_PLY < (1 << 16));
+    assert(depth > 0 && depth <= MAX_PLY && std::abs(n) < (1 << 24));
+    return int(i64(n) * Multipliers[depth] / (i64(1) << Shift));
+}
+
 namespace TB = Tablebases;
 
 void syzygy_extend_pv(const OptionsMap&            options,
@@ -1444,7 +1464,7 @@ moves_loop:  // When in check, search starts here
 
             // Scale up reductions for expected ALL nodes
             if (allNode)
-                r += r * 268 / (256 * depth + 286);
+                r += divide_by_depth_term<286, 256>(r * 268, depth);
 
             // When seeking a mate, reduce non-checking moves more and checking moves less
             if (seekMate && r > 0)
@@ -1646,7 +1666,7 @@ moves_loop:  // When in check, search starts here
 
     // Adjust best value for fail high cases
     if (bestValue >= beta && !is_decisive(bestValue) && !is_decisive(alpha))
-        bestValue = (bestValue * depth + beta) / (depth + 1);
+        bestValue = divide_by_depth_term<1, 1>(bestValue * depth + beta, depth);
 
     // All legal moves have been searched: if there are no legal moves, it
     // must be a mate or a stalemate (just a fail low score if we are in a
