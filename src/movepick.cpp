@@ -114,20 +114,21 @@ struct MoveSorter {
     #endif
     static constexpr int LANES = sizeof(Vec) / sizeof(int);
 
-    int     values[MAX_ELEMENTS];
-    ExtMove moves[MAX_ELEMENTS];
+    // Lists are ranked in steps of this many moves
+    static constexpr int STEP = 8;
+    static_assert(STEP % LANES == 0 && MAX_ELEMENTS % STEP == 0);
 
-    MoveSorter() {
-        for (int& v : values)
-            v = std::numeric_limits<int>::min();
-    }
+    int     values[MAX_ELEMENTS + STEP];
+    ExtMove moves[MAX_ELEMENTS];
 
     template<int N>
     void write_ranked(ExtMove* dst, int n) const {
         constexpr int CHUNKS = N / LANES;
         Vec           vals[CHUNKS], index[CHUNKS];
 
-        for (int k = 0; k < CHUNKS; ++k)
+        // Unroll so that each chunk is a plain vector load. GCC otherwise merges
+        // the copies of the largest size into a slow rep movs.
+        UNROLLED_FOR (int k = 0; k < CHUNKS; ++k)
         {
             std::memcpy(&vals[k], values + k * LANES, sizeof(Vec));
             for (int l = 0; l < LANES; ++l)
@@ -163,13 +164,16 @@ struct MoveSorter {
     void write_sorted(ExtMove* dst, isize count) {
         assert(count <= MAX_ELEMENTS);
 
-        if (count < MAX_ELEMENTS)
-            values[count] = std::numeric_limits<int>::min();
+        // Entries read past the end of the list must sort below every move
+        for (int i = 0; i < STEP; ++i)
+            values[count + i] = std::numeric_limits<int>::min();
 
         if (count <= 8)
             write_ranked<8>(dst, int(count));
         else if (count <= 16)
             write_ranked<16>(dst, int(count));
+        else if (count <= 24)
+            write_ranked<24>(dst, int(count));
         else
             write_ranked<32>(dst, int(count));
     }
