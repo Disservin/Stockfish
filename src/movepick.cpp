@@ -22,6 +22,7 @@
 #include <cassert>
 #include <cstring>  // IWYU pragma: keep
 #include <limits>
+#include <utility>
 
 #if defined(USE_AVX2)
     #include <immintrin.h>
@@ -172,6 +173,14 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
 
     if (end - begin <= 1)
         return;
+
+    // With two moves only the second can displace the first. Keep ties stable.
+    if (end - begin == 2)
+    {
+        if (begin[1].value >= limit && begin[0] < begin[1])
+            std::swap(begin[0], begin[1]);
+        return;
+    }
 
     ExtMove *sortedEnd = begin, *p = begin;
 
