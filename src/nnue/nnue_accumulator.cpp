@@ -485,14 +485,20 @@ template<int sign>
 sf_always_inline Tile
 apply_features(IndexType j, Tile acc, const u16* indices, int count, const i8* weights) {
     static_assert(sign == +1 || sign == -1);
-    int i = 0;
+    [[maybe_unused]] int i = 0;
 #if defined(USE_PAIRED_WIDENING_ADD)
     for (; i + 1 < count; i += 2)
         acc = apply_feature_pair<sign>(acc, &weights[usize(indices[i]) * Dimensions],
                                        &weights[usize(indices[i + 1]) * Dimensions]);
 #endif
+#if defined(USE_AVX2) && !defined(USE_PAIRED_WIDENING_ADD)
+    // The order of the rows does not matter. Counting down to zero saves a compare per row.
+    for (isize n = count; n != 0; --n)
+        acc = apply_feature_single<sign>(j, acc, &weights[usize(indices[n - 1]) * Dimensions]);
+#else
     for (; i < count; ++i)
         acc = apply_feature_single<sign>(j, acc, &weights[usize(indices[i]) * Dimensions]);
+#endif
     return acc;
 }
 
