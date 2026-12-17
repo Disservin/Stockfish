@@ -210,6 +210,8 @@ template<typename T, usize MaxSize>
 class ValueList {
 
    public:
+    static constexpr usize capacity() { return MaxSize; }
+
     usize size() const { return size_; }
     int   ssize() const { return int(size_); }
     void  push_back(const T& value) {
