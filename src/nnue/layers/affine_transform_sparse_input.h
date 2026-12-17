@@ -350,8 +350,16 @@ class AffineTransformSparseInput {
             {
                 isize       i          = pop_lsb(bits);
                 const auto* input_addr = base_addr + i * sizeof(i32);
-                auto        col =
-                  reinterpret_cast<const invec_t*>(&weights_base[i * OutputDimensions * ChunkSize]);
+
+            #if defined(USE_AVX2) && defined(USE_PEXT) && defined(__GNUC__) && !defined(__clang__)
+                // A rotation equals a shift for a small index. GCC emits the three-operand rorx
+                // for it, which leaves the index intact without a copy.
+                static_assert(OutputDimensions * ChunkSize == 128);
+                const isize offset = isize(__rolq(u64(i), 7));
+            #else
+                const isize offset = i * OutputDimensions * ChunkSize;
+            #endif
+                auto col = reinterpret_cast<const invec_t*>(&weights_base[offset]);
 
             #ifdef FIX_GCC15_MISOPTIMIZATION
                 asm("" : "+r"(col), "+r"(input_addr));
