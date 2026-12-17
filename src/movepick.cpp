@@ -358,14 +358,16 @@ ExtMove* MovePicker::generate_and_score() {
 
             // penalty for moving to a square threatened by a lesser piece
             // or bonus for escaping an attack by a lesser piece.
-            const int delta = bool(threatByLesser[pt] & from) - bool(threatByLesser[pt] & to);
+            // Shift the bitboards instead of masking them, the square needs no bitboard then.
+            const Bitboard lesser = threatByLesser[pt];
+            const int      delta  = int((lesser >> from) & 1) - int((lesser >> to) & 1);
             value += ScaledPieceValue<20>[pt] * delta;
 
             if (lph)
                 value += 8 * (*lph)[m.raw()] / (1 + ply);
 
             // bonus for checks
-            if ((pos.check_squares(pt) & to) && pos.see_ge(m, -75))
+            if (((pos.check_squares(pt) >> to) & 1) && pos.see_ge(m, -75))
                 value += 16384;
 
             m.value = value;
