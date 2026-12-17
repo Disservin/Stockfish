@@ -114,6 +114,22 @@ struct NNZInfo {
     struct NNZCursor {
         u8* out;
 
+    #if defined(USE_AVX2)
+        // Every 4 bytes hold values in [0, 127], so nonzero chunks are positive as i32 and
+        // stay positive when narrowed with signed saturation.
+        void record4(__m256i n0, __m256i n1, __m256i n2, __m256i n3) {
+            const __m256i packed =
+              _mm256_packs_epi16(_mm256_packs_epi32(n0, n1), _mm256_packs_epi32(n2, n3));
+            const __m256i nonzero = _mm256_cmpgt_epi8(packed, _mm256_setzero_si256());
+            // Undo the lane interleaving of both packs
+            const __m256i ordered =
+              _mm256_permutevar8x32_epi32(nonzero, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            const u32 mask = _mm256_movemask_epi8(ordered);
+            memcpy(out, &mask, sizeof(mask));
+            out += sizeof(mask);
+        }
+    #endif
+
         NNZCursor(NNZInfo& info, bool perspective) {
             out = info.bitset + perspective * Dimensions / 64;
         }
