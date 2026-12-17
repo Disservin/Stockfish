@@ -160,6 +160,10 @@ class AffineTransformSparseInput {
         #define vec_load_32(a) __lasx_xvldrepl_w(reinterpret_cast<const void*>(a), 0)
     #elif defined(USE_LSX)
         #define vec_load_32(a) __lsx_vldrepl_w(reinterpret_cast<const void*>(a), 0)
+    #elif defined(USE_AVX2) && !defined(USE_AVX512)
+        // Keeps the chunk index as a scaled address, where set1 needs the full address
+        #define vec_load_32(a) \
+            _mm256_castps_si256(_mm256_broadcast_ss(reinterpret_cast<const float*>(a)))
     #else
         #define vec_load_32(a) vec_set_32(load_as<i32>(a))
     #endif
