@@ -98,6 +98,13 @@ static constexpr Piece Pieces[] = {W_PAWN, W_KNIGHT, W_BISHOP, W_ROOK, W_QUEEN, 
 // Pack pieces into nibbles: lower half of the board to even nibbles, upper half to odd nibbles
 inline std::array<u8, 32> pack_pieces(const std::array<Piece, SQUARE_NB>& arr) {
     std::array<u8, 32> p;
+#if defined(USE_AVX2)
+    // A single store also lets the caller's 32-byte copy forward from it.
+    const __m256i lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&arr[0]));
+    const __m256i hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&arr[32]));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p.data()),
+                        _mm256_or_si256(lo, _mm256_slli_epi64(hi, 4)));
+#else
     for (int k = 0; k < 32; k += 8)
     {
         u64 a, b;
@@ -106,6 +113,7 @@ inline std::array<u8, 32> pack_pieces(const std::array<Piece, SQUARE_NB>& arr) {
         a |= b << 4;
         memcpy(&p[k], &a, 8);
     }
+#endif
     return p;
 }
 
