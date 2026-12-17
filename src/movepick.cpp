@@ -118,40 +118,38 @@ struct MoveSorter {
     static constexpr int STEP = 8;
     static_assert(STEP % LANES == 0 && MAX_ELEMENTS % STEP == 0);
 
-    int     values[MAX_ELEMENTS + STEP];
+    // Scores are scaled to make room for the position in the list. That makes all keys
+    // distinct, with the earlier of two moves with equal scores having the larger key.
+    int     keys[MAX_ELEMENTS + STEP];
     ExtMove moves[MAX_ELEMENTS];
+
+    void set(isize i, const ExtMove& m) {
+        assert(std::abs(m.value) < std::numeric_limits<int>::max() / MAX_ELEMENTS);
+        keys[i]  = m.value * MAX_ELEMENTS - int(i);
+        moves[i] = m;
+    }
 
     template<int N>
     void write_ranked(ExtMove* dst, int n) const {
         constexpr int CHUNKS = N / LANES;
-        Vec           vals[CHUNKS], index[CHUNKS];
+        Vec           chunk[CHUNKS];
 
-        // Unroll so that each chunk is a plain vector load. GCC otherwise merges
-        // the copies of the largest size into a slow rep movs.
         UNROLLED_FOR (int k = 0; k < CHUNKS; ++k)
-        {
-            std::memcpy(&vals[k], values + k * LANES, sizeof(Vec));
-            for (int l = 0; l < LANES; ++l)
-                index[k][l] = k * LANES + l;
-        }
+            std::memcpy(&chunk[k], keys + k * LANES, sizeof(Vec));
 
         for (int i = 0; i < n; ++i)
         {
-            const int v    = values[i];
+            const int key  = keys[i];
             int       rank = 0;
 
-            assert(v > std::numeric_limits<int>::min());
     #ifdef USE_AVX2
-            // Count one sign bit per comparison, including earlier moves tied with v.
-            for (int k = 0; k < CHUNKS; ++k)
-            {
-                const Vec above = vals[k] > v + Vec(index[k] < i);
-                rank += popcount(_mm256_movemask_ps(reinterpret_cast<__m256>(above)));
-            }
+            // Count one sign bit per comparison
+            UNROLLED_FOR (int k = 0; k < CHUNKS; ++k)
+                rank += popcount(_mm256_movemask_ps(reinterpret_cast<__m256>(Vec(chunk[k] > key))));
     #else
             Vec above = {};
             for (int k = 0; k < CHUNKS; ++k)
-                above -= Vec(vals[k] > v + Vec(index[k] < i));
+                above -= Vec(chunk[k] > key);
 
             for (int l = 0; l < LANES; ++l)
                 rank += above[l];
@@ -166,7 +164,7 @@ struct MoveSorter {
 
         // Entries read past the end of the list must sort below every move
         for (int i = 0; i < STEP; ++i)
-            values[count + i] = std::numeric_limits<int>::min();
+            keys[count + i] = std::numeric_limits<int>::min();
 
         if (count <= 8)
             write_ranked<8>(dst, int(count));
@@ -219,10 +217,7 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
     {
         count = std::min<isize>(end - begin, MoveSorter::MAX_ELEMENTS);
         for (isize i = 0; i < count; ++i)
-        {
-            sorter.values[i] = begin[i].value;
-            sorter.moves[i]  = begin[i];
-        }
+            sorter.set(i, begin[i]);
         p = begin + count;
     }
     else
@@ -230,8 +225,7 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
         {
             const bool keep = p->value >= limit;
 
-            sorter.values[count] = p->value;
-            sorter.moves[count]  = *p;
+            sorter.set(count, *p);
 
             *p = p[(begin + count - p) & -isize(keep)];
             count += keep;
@@ -380,7 +374,7 @@ ExtMove* MovePicker::generate_and_score() {
         else  // Type == EVASIONS
         {
             if (pos.capture_stage(m))
-                m.value = PieceValue[capturedPiece] + (1 << 28);
+                m.value = PieceValue[capturedPiece] + (1 << 24);
             else
                 m.value = (*mainHist)[m.raw()] + (*ch0)[pc][to];
         }
