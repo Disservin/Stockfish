@@ -327,6 +327,10 @@ ExtMove* MovePicker::generate_and_score() {
     const auto* lph =
       Type == QUIETS && ply < LOW_PLY_HISTORY_SIZE ? &(*lowPlyHistory)[ply] : nullptr;
 
+    // Multiplying with the reciprocal, rounded up, truncates exactly like 8 * x / (1 + ply)
+    [[maybe_unused]] const i64 lowPlyScale =
+      Type == QUIETS && lph ? ((8 << 20) + ply) / (1 + ply) : 0;
+
     ExtMove* it = cur;
     for (const Move move : ml)
     {
@@ -364,7 +368,7 @@ ExtMove* MovePicker::generate_and_score() {
             value += ScaledPieceValue<20>[pt] * delta;
 
             if (lph)
-                value += 8 * (*lph)[m.raw()] / (1 + ply);
+                value += int(i64((*lph)[m.raw()]) * lowPlyScale / (1 << 20));
 
             // bonus for checks
             if (((pos.check_squares(pt) >> to) & 1) && pos.see_ge(m, -75))
