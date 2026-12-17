@@ -19,6 +19,7 @@
 #include "pp_3wide.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdint>
 
@@ -49,6 +50,18 @@ static inline __m256i pp_idx_epi16(__m256i a, __m256i b) {
     return _mm256_add_epi16(_mm256_add_epi16(_mm256_srli_epi16(prod, 1), lo),
                             _mm256_set1_epi16(i16(PP_3Wide::IndexBase)));
 }
+#else
+static constexpr usize PawnIdNb = 96;
+
+// Indices of all pairs. Consecutive lookups share the first pawn and thus a row.
+static constexpr auto PairIndices = [] {
+    std::array<std::array<u16, PawnIdNb>, PawnIdNb> table{};
+    for (IndexType a = 0; a < PawnIdNb; ++a)
+        for (IndexType b = 0; b < PawnIdNb; ++b)
+            if (a != b)
+                table[a][b] = u16(pp_idx(a, b));
+    return table;
+}();
 #endif
 
 template<usize N>
@@ -108,16 +121,18 @@ static void append_indices_impl(Color perspective,
         }
 #else
         const Color aCol = (pawnsB & a) ? BLACK : WHITE;
-        IndexType   aId[N];
+        const u16*  row[N];
         for (usize i = 0; i < N; ++i)
-            aId[i] = make_pawn_id(Color(aCol ^ perspective ^ i), Square(u8(a) ^ orientation[i]));
+            row[i] = PairIndices[make_pawn_id(Color(aCol ^ perspective ^ i),
+                                              Square(u8(a) ^ orientation[i]))]
+                       .data();
 
         auto push = [&](Square to, Color pairedColor) {
             for (usize i = 0; i < N; ++i)
             {
                 const IndexType bId   = make_pawn_id(Color(pairedColor ^ perspective ^ i),
                                                      Square(u8(to) ^ orientation[i]));
-                const IndexType index = pp_idx(aId[i], bId);
+                const IndexType index = row[i][bId];
                 if (prefetchBase)
                     prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(
                       reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(prefetchBase)
