@@ -190,6 +190,7 @@ class Position {
                               DirtyThreats* const dts,
                               Bitboard            noRaysContaining = -1ULL) const;
     void move_piece(Square from, Square to, DirtyThreats* const dts = nullptr);
+    void capture_piece(Square from, Square to, DirtyThreats* const dts);
     template<bool Do>
     void do_castling(Color               us,
                      Square              from,
@@ -414,6 +415,30 @@ inline void Position::move_piece(Square from, Square to, DirtyThreats* const dts
 
     if (dts)
         update_piece_threats(pc, true, to, dts, fromTo);
+}
+
+// Moves the piece on 'from' onto the enemy piece on 'to'
+inline void Position::capture_piece(Square from, Square to, DirtyThreats* const dts) {
+    const Piece pc       = board[from];
+    const Piece captured = board[to];
+
+    assert(color_of(pc) != color_of(captured));
+
+    update_piece_threats(pc, false, from, dts);
+
+    byTypeBB[ALL_PIECES] ^= from;
+    byTypeBB[type_of(captured)] ^= to;
+    byTypeBB[type_of(pc)] ^= from | to;
+    byColorBB[color_of(captured)] ^= to;
+    byColorBB[color_of(pc)] ^= from | to;
+    board[from] = NO_PIECE;
+    board[to]   = pc;
+    pieceCount[captured]--;
+    pieceCount[make_piece(color_of(captured), ALL_PIECES)]--;
+
+    // Threats to and from a square do not depend on what stands on it
+    update_piece_threats<false>(captured, false, to, dts);
+    update_piece_threats<false>(pc, true, to, dts);
 }
 
 inline void Position::swap_piece(Square s, Piece pc, DirtyThreats* const dts) {

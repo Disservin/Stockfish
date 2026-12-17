@@ -1099,7 +1099,9 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     {
         const Piece toPc = m.type_of() == PROMOTION ? make_piece(us, m.promotion_type()) : pc;
 
-        if (captured && m.type_of() != EN_PASSANT)
+        if (captured && m.type_of() == NORMAL)
+            capture_piece(from, to, &dts);
+        else if (captured && m.type_of() == PROMOTION)
         {
             remove_piece(from, &dts);
             swap_piece(to, toPc, &dts);
