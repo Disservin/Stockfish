@@ -38,6 +38,10 @@ struct alignas(64) ThreatLUTs {
     std::array<std::array<std::array<u32, 2>, PIECE_NB>, PIECE_NB> lut1{};
     // [pt][from][to]
     std::array<std::array<std::array<u16, SQUARE_NB>, SQUARE_NB>, PIECE_TYPE_NB> lut2{};
+#ifdef USE_PEXT
+    // [pt][to][from], with from < to in the top bit. The order matches DirtyThreat's fields.
+    std::array<u16, PIECE_TYPE_NB * SQUARE_NB * SQUARE_NB> dirtyLut{};
+#endif
 };
 
 constexpr std::array<Piece, 12> AllPieces = {
@@ -60,8 +64,15 @@ constexpr auto init_threat_luts() {
             auto&          row   = tables.lut2[pt][from];
 
             for (Square to = SQ_A1; to <= SQ_H8; ++to)
+            {
                 row[to] =
                   offset + constexpr_popcount(((1ULL << to) - 1) & (to < from ? below : above));
+#ifdef USE_PEXT
+                assert(row[to] < (1 << 15));
+                tables.dirtyLut[(pt * SQUARE_NB + to) * SQUARE_NB + from] =
+                  row[to] | ((from < to) << 15);
+#endif
+            }
 
             if (pt != PAWN || (from >= SQ_A2 && from <= SQ_H7))
                 offset += constexpr_popcount(above);
@@ -116,6 +127,39 @@ sf_always_inline IndexType FullThreats::make_index(
     return threat_luts.lut1[attacker_oriented][attacked_oriented][from_oriented < to_oriented]
          + threat_luts.lut2[type_of(attacker)][from_oriented][to_oriented];
 }
+
+// Maps dirty threats to feature indices for one perspective
+class DirtyThreatIndexer {
+   public:
+    DirtyThreatIndexer(Color perspective, Square ksq) {
+        const u32 orient = OrientTBL[ksq] ^ (56 * perspective);
+        flip = (orient << DirtyThreat::PcSqOffset) | (orient << DirtyThreat::ThreatenedSqOffset)
+             | ((0x88u * perspective) << DirtyThreat::ThreatenedPcOffset);
+    }
+
+    sf_always_inline IndexType operator()(u32 raw) const {
+        // Orients both squares and both pieces
+        raw ^= flip;
+
+        const unsigned pair = u8(raw >> DirtyThreat::ThreatenedPcOffset);
+#ifdef USE_PEXT
+        constexpr u32 Fields = (63u << DirtyThreat::PcSqOffset)
+                             | (63u << DirtyThreat::ThreatenedSqOffset)
+                             | (7u << DirtyThreat::PcOffset);
+
+        const unsigned entry = threat_luts.dirtyLut[_pext_u32(raw, Fields)];
+        return (&threat_luts.lut1[0][0][0])[2 * pair + (entry >> 15)] + (entry & 0x7fff);
+#else
+        const unsigned from = u8(raw >> DirtyThreat::PcSqOffset);
+        const unsigned to   = u8(raw >> DirtyThreat::ThreatenedSqOffset);
+        return (&threat_luts.lut1[0][0])[pair][from < to]
+             + threat_luts.lut2[(pair >> 4) & 7][from][to];
+#endif
+    }
+
+   private:
+    u32 flip;
+};
 
 // Get a list of indices for active features in ascending order
 
@@ -178,19 +222,12 @@ void FullThreats::append_changed_indices(Color                   perspective,
                                          IndexList&              added,
                                          const ThreatWeightType* prefetchBase,
                                          IndexType               prefetchStride) {
-    const unsigned orient    = OrientTBL[ksq] ^ (56 * perspective);
-    const unsigned pair_swap = 0x88 * perspective;
-    const auto*    lut1_flat = &threat_luts.lut1[0][0];
+    const DirtyThreatIndexer indexer(perspective, ksq);
 
     for (const auto& dirty : diff.list)
     {
-        const u32      raw   = dirty.raw();
-        const unsigned from  = u8(raw) ^ orient;
-        const unsigned to    = u8(raw >> 8) ^ orient;
-        const unsigned pair  = u8(raw >> 16);
-        const auto&    plut2 = threat_luts.lut2[(pair >> 4) & 7];
-
-        const IndexType index = lut1_flat[pair ^ pair_swap][from < to] + plut2[from][to];
+        const u32       raw   = dirty.raw();
+        const IndexType index = indexer(raw);
 
         if (prefetchBase)
             prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(reinterpret_cast<const void*>(
@@ -212,25 +249,14 @@ void FullThreats::append_changed_indices_both(Square                  white_ksq,
                                               IndexList&              black_added,
                                               const ThreatWeightType* prefetchBase,
                                               IndexType               prefetchStride) {
-    const unsigned w_orient  = OrientTBL[white_ksq];
-    const unsigned b_orient  = OrientTBL[black_ksq] ^ 56;
-    const auto*    lut1_flat = &threat_luts.lut1[0][0];
+    const DirtyThreatIndexer whiteIndexer(WHITE, white_ksq);
+    const DirtyThreatIndexer blackIndexer(BLACK, black_ksq);
 
     for (const auto& dirty : diff.list)
     {
-        const u32      raw   = dirty.raw();
-        const unsigned from  = u8(raw);
-        const unsigned to    = u8(raw >> 8);
-        const unsigned pair  = u8(raw >> 16);
-        const auto&    plut2 = threat_luts.lut2[(pair >> 4) & 7];
-
-        const unsigned  w_from      = from ^ w_orient;
-        const unsigned  w_to        = to ^ w_orient;
-        const IndexType white_index = lut1_flat[pair][w_from < w_to] + plut2[w_from][w_to];
-
-        const unsigned  b_from      = from ^ b_orient;
-        const unsigned  b_to        = to ^ b_orient;
-        const IndexType black_index = lut1_flat[pair ^ 0x88][b_from < b_to] + plut2[b_from][b_to];
+        const u32       raw         = dirty.raw();
+        const IndexType white_index = whiteIndexer(raw);
+        const IndexType black_index = blackIndexer(raw);
 
         if (prefetchBase)
         {
