@@ -969,6 +969,10 @@ void update_accumulator_refresh_cache(Color                     perspective,
 
 // Updates accumulator for a king move or a block change, and also updates the
 // accumulator cache for the old and new king position and block.
+#if defined(USE_AVX512ICL) && defined(__GNUC__) && !defined(__clang__)
+// Avoid the same tile register copies as in apply_combined.
+__attribute__((optimize("no-tree-pre")))
+#endif
 bool AccumulatorStack::try_hybrid_update(Color                     perspective,
                                          const Position&           pos,
                                          const FeatureTransformer& featureTransformer,
