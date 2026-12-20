@@ -381,27 +381,11 @@ class Worker {
 
     Value evaluate(const Position&, int* error = nullptr);
 
-    // Expected errors of recently evaluated positions, for nodes that take their
-    // static eval from the TT, which has no room for them.
-    int  error_probe(Key key) const;
-    void error_store(Key key, int error);
-
-    // (expected error - ErrorCenter) of the node, or 0 if unknown
-    int error_excess(const Stack* ss) const { return ss->evalError < 0 ? 0 : ss->evalError - errorCenter; }
-
     LimitsType limits;
 
     usize              pvIdx, pvLast;
     RelaxedAtomic<u64> nodes, tbHits, bestMoveChanges;
     int                selDepth, nmpMinPly;
-
-    // Search parameters driven by the net's error head, read from the UCI options at
-    // the start of each search. All 0 means the error head is not used.
-    int  errorCenter = 0, errorFutility = 0, errorNullMove = 0, errorLmr = 0;
-    bool useError = false;
-
-    static constexpr usize ErrorCacheSize = 1 << 18;
-    std::vector<u32>       errorCache;
 
     Position  rootPos;
     RootMoves rootMoves;
