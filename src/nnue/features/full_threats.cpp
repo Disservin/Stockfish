@@ -216,6 +216,11 @@ void FullThreats::append_changed_indices_both(Square                  white_ksq,
     const unsigned b_orient  = OrientTBL[black_ksq] ^ 56;
     const auto*    lut1_flat = &threat_luts.lut1[0][0];
 
+#if defined(USE_AVX512ICL)
+    IndexList* const white[] = {&white_removed, &white_added};
+    IndexList* const black[] = {&black_removed, &black_added};
+#endif
+
     for (const auto& dirty : diff.list)
     {
         const u32      raw   = dirty.raw();
@@ -240,6 +245,10 @@ void FullThreats::append_changed_indices_both(Square                  white_ksq,
               reinterpret_cast<uintptr_t>(prefetchBase) + uintptr_t(black_index) * prefetchStride));
         }
 
+#if defined(USE_AVX512ICL)
+        white[raw >> 31]->push_back_if_lt(white_index, Dimensions);
+        black[raw >> 31]->push_back_if_lt(black_index, Dimensions);
+#else
         if (raw >> 31)
         {
             white_added.push_back_if_lt(white_index, Dimensions);
@@ -250,6 +259,7 @@ void FullThreats::append_changed_indices_both(Square                  white_ksq,
             white_removed.push_back_if_lt(white_index, Dimensions);
             black_removed.push_back_if_lt(black_index, Dimensions);
         }
+#endif
     }
 }
 
