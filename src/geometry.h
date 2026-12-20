@@ -180,7 +180,7 @@ constexpr auto IncomingInclusions = [] {
 
 static u64 non_zero(__m512i v) { return _mm512_test_epi8_mask(v, v); }
 static u64 non_king(__m512i v) {
-    return non_zero(_mm512_and_si512(v, _mm512_set1_epi8(~Geometry::PBIT_KING)));
+    return _mm512_test_epi8_mask(v, _mm512_set1_epi8(~Geometry::PBIT_KING));
 }
 
 static u64 ray_flip(u64 br) { return (br << 32) | (br >> 32); }
@@ -219,18 +219,17 @@ inline u64 find_closest(__m512i pbit) {
 
 inline u64 outgoing_threats(Piece pc, __m512i pbit, u64 closest) {
     return OutgoingThreatsMask[pc]
-         & non_zero(_mm512_and_si512(pbit, _mm512_set1_epi8(OutgoingInclusions[pc]))) & closest;
+         & _mm512_test_epi8_mask(pbit, _mm512_set1_epi8(OutgoingInclusions[pc])) & closest;
 }
 
 inline u64 incoming_threats(Piece pc, __m512i pbit, u64 closest) {
-    return non_zero(
-             _mm512_and_si512(_mm512_and_si512(pbit, _mm512_loadu_epi8(IncomingThreatsMask.data())),
-                              _mm512_set1_epi8(IncomingInclusions[pc])))
-         & closest;
+    const auto mask = _mm512_and_si512(_mm512_loadu_epi8(IncomingThreatsMask.data()),
+                                       _mm512_set1_epi8(IncomingInclusions[pc]));
+    return _mm512_test_epi8_mask(pbit, mask) & closest;
 }
 
 inline u64 find_sliders(__m512i pbit, u64 closest) {
-    return non_zero(_mm512_and_si512(pbit, _mm512_loadu_epi8(SliderMask.data()))) & closest;
+    return _mm512_test_epi8_mask(pbit, _mm512_loadu_epi8(SliderMask.data())) & closest;
 }
 
 #endif
