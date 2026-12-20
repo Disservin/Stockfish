@@ -222,9 +222,20 @@ class AffineTransformSparseInput {
               reinterpret_cast<const invec_t*>(&weights_cp[i2 * OutputDimensions * ChunkSize]);
             UNROLLED_FOR (IndexType k = 0; k < NumAccums; ++k)
             {
+        #if defined(USE_AVX512ICL) && defined(__GNUC__) && !defined(__clang__)
+                // Tie the destination to the running sum. GCC otherwise copies
+                // four ZMM registers before and after each iteration.
+                auto dot = [](outvec_t& sum, invec_t in, const invec_t& weight) {
+                    asm("vpdpbusd {%2, %1, %0|%0, %1, %2}" : "+v"(sum) : "v"(in), "m"(weight));
+                };
+                dot(acc[k], in0, col0[k]);
+                dot(acc[k + NumAccums], in1, col1[k]);
+                dot(acc[k + 2 * NumAccums], in2, col2[k]);
+        #else
                 vec_add_dpbusd_32(acc[k], in0, col0[k]);
                 vec_add_dpbusd_32(acc[k + NumAccums], in1, col1[k]);
                 vec_add_dpbusd_32(acc[k + 2 * NumAccums], in2, col2[k]);
+        #endif
             }
         }
 
