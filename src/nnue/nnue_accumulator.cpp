@@ -756,7 +756,11 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
 
 Bitboard get_changed_pieces(const std::array<Piece, SQUARE_NB>& oldPieces,
                             const std::array<Piece, SQUARE_NB>& newPieces) {
-#if defined(USE_AVX2)
+#if defined(USE_AVX512ICL)
+    static_assert(sizeof(Piece) == 1);
+    return _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(oldPieces.data()),
+                                   _mm512_loadu_si512(newPieces.data()));
+#elif defined(USE_AVX2)
     static_assert(sizeof(Piece) == 1);
     Bitboard sameBB = 0;
 
