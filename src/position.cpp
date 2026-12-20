@@ -1297,7 +1297,7 @@ void Position::update_piece_threats(Piece               pc,
 
         const u64 victims     = ray_flip(closest2 & non_king(pbit) & 0xFEFEFEFEFEFEFEFE);
         const u64 sliders     = find_sliders(pbit, closest2);
-        const u64 discoveries = ray_fill(victims) & ray_fill(sliders);
+        const u64 discoveries = discovery_mask(victims, sliders);
 
         write_slider_dirties<PutPiece>(squares, pieces, sliders & discoveries,
                                        victims & discoveries, dts);
@@ -1330,8 +1330,8 @@ void update_piece_threats_on_move(
     const u64  dst_victims     = ray_flip(dst_closest2 & non_king(dst_pbit) & 0xFEFEFEFEFEFEFEFE);
     const u64  src_sliders     = find_sliders(src_pbit, src_closest2);
     const u64  dst_sliders     = find_sliders(dst_pbit, dst_closest2);
-    const u64  src_discoveries = ray_fill(src_victims) & ray_fill(src_sliders);
-    const u64  dst_discoveries = ray_fill(dst_victims) & ray_fill(dst_sliders);
+    const u64  src_discoveries = discovery_mask(src_victims, src_sliders);
+    const u64  dst_discoveries = discovery_mask(dst_victims, dst_sliders);
 
     if (type_of(pc) != KING)
     {

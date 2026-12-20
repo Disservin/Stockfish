@@ -184,9 +184,13 @@ static u64 non_king(__m512i v) {
 }
 
 static u64 ray_flip(u64 br) { return (br << 32) | (br >> 32); }
-static u64 ray_fill(u64 br) {
-    br = (br + 0x7E7E7E7E7E7E7E7EULL) & 0x8080808080808080ULL;
-    return br - (br >> 7);
+static u64 discovery_mask(u64 victims, u64 sliders) {
+    // Each ray byte has at most one bit set in positions 1..7. Adding 0x7e
+    // marks occupied rays without carrying into the next byte. Intersect
+    // the markers before expanding them back to the seven ray squares.
+    constexpr u64 bias = 0x7E7E7E7E7E7E7E7EULL;
+    const u64 both = (victims + bias) & (sliders + bias) & 0x8080808080808080ULL;
+    return both - (both >> 7);
 }
 
 inline __m512i rayspace_permutation_for(Square s) {
