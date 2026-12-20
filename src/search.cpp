@@ -46,6 +46,7 @@
 #include "thread.h"
 #include "timeman.h"
 #include "tt.h"
+#include "tune.h"
 #include "types.h"
 #include "uci.h"
 #include "ucioption.h"
@@ -87,11 +88,16 @@ namespace {
 // Search parameters that use the net's expected error in its own eval. Each acts on
 // error_excess(): the expected error minus ErrorCenter, in per mille of a game
 // result. It is positive where the eval is less reliable than usual and negative
-// where it is more reliable. The values are untuned starting guesses.
-constexpr int ErrorCenter   = 50;   // the usual expected error (the analysed net's mean is ~49)
-constexpr int ErrorFutility = 400;  // futility margin added per 1000 per mille of excess
-constexpr int ErrorNullMove = 400;  // null move margin added per 1000 per mille of excess
-constexpr int ErrorLMR      = 256;  // reduction removed (1024 = one ply) per 100 per mille of excess
+// where it is more reliable. The values are untuned starting guesses, exposed for
+// SPSA; the ranges allow each weight to change sign.
+int ErrorCenter   = 50;   // the usual expected error (the analysed net's mean is ~49)
+int ErrorFutility = 400;  // futility margin added per 1000 per mille of excess
+int ErrorNullMove = 400;  // null move margin added per 1000 per mille of excess
+int ErrorLMR      = 256;  // reduction removed (1024 = one ply) per 100 per mille of excess
+
+TUNE(SetRange(0, 150), ErrorCenter);
+TUNE(SetRange(-400, 1200), ErrorFutility, ErrorNullMove);
+TUNE(SetRange(-256, 768), ErrorLMR);
 
 // The node's expected error minus ErrorCenter, or 0 if it is unknown
 int error_excess(const Stack* ss) { return ss->evalError < 0 ? 0 : ss->evalError - ErrorCenter; }
