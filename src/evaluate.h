@@ -46,7 +46,12 @@ std::string trace(Position& pos, const Eval::NNUE::Network& network);
 Value evaluate(const NNUE::Network&           network,
                const Position&                pos,
                Eval::NNUE::AccumulatorStack&  accumulators,
-               Eval::NNUE::AccumulatorCaches& caches);
+               Eval::NNUE::AccumulatorCaches& caches,
+               int*                           error = nullptr);
+
+// Scale of the expected error that evaluate() returns: ErrorScale is an error of
+// a whole game result (1.0 in expected score)
+constexpr int ErrorScale = 1000;
 }  // namespace Eval
 
 }  // namespace Stockfish

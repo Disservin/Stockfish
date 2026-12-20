@@ -431,10 +431,14 @@ bool Search::Worker::iterative_deepening() {
           &continuationHistory[0][0][NO_PIECE][0];  // Use as a sentinel
         (ss - i)->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
         (ss - i)->staticEval                    = VALUE_NONE;
+        (ss - i)->evalError                     = -1;
     }
 
     for (int i = 0; i <= MAX_PLY + 2; ++i)
-        (ss + i)->ply = i;
+    {
+        (ss + i)->ply       = i;
+        (ss + i)->evalError = -1;
+    }
 
     ss->pv = &pv;
 
@@ -447,6 +451,15 @@ bool Search::Worker::iterative_deepening() {
     }
 
     usize multiPV = usize(options["MultiPV"]);
+
+    // Parameters that use the net's error head
+    errorCenter   = int(options["ErrorCenter"]);
+    errorFutility = int(options["ErrorFutility"]);
+    errorNullMove = int(options["ErrorNullMove"]);
+    errorLmr      = int(options["ErrorLMR"]);
+    useError      = errorFutility || errorNullMove || errorLmr;
+    if (useError && errorCache.empty())
+        errorCache.assign(ErrorCacheSize, 0);
     Skill skill(options["Skill Level"], options["UCI_LimitStrength"] ? int(options["UCI_Elo"]) : 0);
 
     // When playing with strength handicap enable MultiPV search that we will
@@ -830,6 +843,8 @@ void Search::Worker::clear() {
             h.fill(5);
 
     refreshTable.clear(network[numaAccessToken]);
+
+    std::fill(errorCache.begin(), errorCache.end(), 0);
 }
 
 
@@ -943,14 +958,29 @@ Value Search::Worker::search(
 
     // Skip early pruning when in check
     if (ss->inCheck)
+    {
         ss->staticEval = eval = (ss - 2)->staticEval;
+        ss->evalError         = (ss - 2)->evalError;
+    }
     else if (excludedMove)
         unadjustedStaticEval = eval = ss->staticEval;
     else
     {
         // Never assume anything about values stored in TT
-        unadjustedStaticEval = ttHit && is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
-        ss->staticEval       = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        ss->evalError = -1;
+        if (ttHit && is_valid(ttData.eval))
+        {
+            unadjustedStaticEval = ttData.eval;
+            if (useError)
+                ss->evalError = error_probe(posKey);
+        }
+        else
+        {
+            unadjustedStaticEval = evaluate(pos, useError ? &ss->evalError : nullptr);
+            if (useError)
+                error_store(posKey, ss->evalError);
+        }
+        ss->staticEval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
         // ttValue can be used as a better position evaluation
         eval =
           ttHit && supports_eval_adjustment(ttData, ss->staticEval) ? ttData.value : ss->staticEval;
@@ -1119,13 +1149,17 @@ Value Search::Worker::search(
                              - (2790 * improving + 316 * opponentWorsening) * futilityMult / 1024
                              + std::abs(correctionValue) / 187260;
 
+        // Prune less where the eval is less reliable than usual, and more where it is more
+        futilityMargin += errorFutility * error_excess(ss) / 1000;
+
         if (eval - futilityMargin >= beta)
             return (702 * beta + 322 * eval) / 1024;
     }
 
     // Step 10. Null move search with verification search
     if (cutNode
-        && ss->staticEval + 50 * ss->priorNMPFailHigh >= beta - 14 * depth - 46 * improving + 368
+        && ss->staticEval + 50 * ss->priorNMPFailHigh
+             >= beta - 14 * depth - 46 * improving + 368 + errorNullMove * error_excess(ss) / 1000
         && !excludedMove && pos.non_pawn_material(us) && ss->ply >= nmpMinPly && beta >= -2028)
     {
         assert((ss - 1)->currentMove != Move::null());
@@ -1450,6 +1484,9 @@ moves_loop:  // When in check, search starts here
 
             r -= moveCount * 70;
             r -= std::abs(correctionValue) / 25622;
+
+            // Reduce less where the eval is less reliable than usual, and more where it is more
+            r -= errorLmr * error_excess(ss) / 100;
 
             // Increase reduction for cut nodes
             if (cutNode)
@@ -1960,8 +1997,28 @@ TimePoint Search::Worker::elapsed() const {
 
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
-Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+Value Search::Worker::evaluate(const Position& pos, int* error) {
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable, error);
+}
+
+// An error cache entry holds a tag from the high bits of the key (with its lowest
+// bit set, so an empty entry never matches) above an 11-bit expected error.
+namespace {
+constexpr int ErrorBits = 11;
+static_assert(Eval::ErrorScale < (1 << ErrorBits));
+
+u32 error_cache_tag(Key key) { return (u32(key >> (64 - 32 + ErrorBits)) | 1) << ErrorBits; }
+}
+
+int Search::Worker::error_probe(Key key) const {
+    const u32 entry = errorCache[key & (ErrorCacheSize - 1)];
+    return (entry & ~((1u << ErrorBits) - 1)) == error_cache_tag(key)
+           ? int(entry & ((1u << ErrorBits) - 1))
+           : -1;
+}
+
+void Search::Worker::error_store(Key key, int error) {
+    errorCache[key & (ErrorCacheSize - 1)] = error_cache_tag(key) | u32(error);
 }
 
 namespace {

@@ -120,6 +120,19 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 
     options.add("UCI_ShowWDL", Option(false));
 
+    // Search parameters that use the net's error head (all 0: unused). Each one
+    // acts on (expected error - ErrorCenter), with the error in per mille of a
+    // game result: positive in positions where the eval is less reliable than
+    // usual, negative where it is more reliable.
+    // ErrorCenter: the error treated as usual, in per mille.
+    options.add("ErrorCenter", Option(50, 0, 1000));
+    // ErrorFutility: futility margin (child node) added per 1000 per mille of error.
+    options.add("ErrorFutility", Option(0, -5000, 5000));
+    // ErrorNullMove: null move margin added per 1000 per mille of error.
+    options.add("ErrorNullMove", Option(0, -5000, 5000));
+    // ErrorLMR: late move reduction (1024 = one ply) removed per 100 per mille of error.
+    options.add("ErrorLMR", Option(0, -4096, 4096));
+
     options.add(  //
       "SyzygyPath", Option("", [](const Option& o) {
           Tablebases::init(o);

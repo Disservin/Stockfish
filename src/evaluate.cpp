@@ -52,13 +52,23 @@ static Value scale_evaluation(Value nnue, const Position& pos) {
     return v;
 }
 
+// If error is given, it receives the net's prediction of its own error in this
+// position, in units of 1 / ErrorScale of a game result. The error head is only
+// evaluated when it is asked for.
 Value Eval::evaluate(const Eval::NNUE::Network&     network,
                      const Position&                pos,
                      Eval::NNUE::AccumulatorStack&  accumulators,
-                     Eval::NNUE::AccumulatorCaches& caches) {
+                     Eval::NNUE::AccumulatorCaches& caches,
+                     int*                           error) {
 
     assert(!pos.checkers());
-    Value nnue = network.evaluate(pos, accumulators, caches);
+
+    if (!error)
+        return scale_evaluation(network.evaluate(pos, accumulators, caches), pos);
+
+    i32   rawError;
+    Value nnue = network.evaluate(pos, accumulators, caches, &rawError);
+    *error     = std::clamp(int(i64(rawError) * ErrorScale / NNUE::ErrorOne), 0, ErrorScale);
     return scale_evaluation(nnue, pos);
 }
 
@@ -80,10 +90,13 @@ std::string Eval::trace(Position& pos, const Eval::NNUE::Network& network) {
 
     ss << std::showpoint << std::showpos << std::fixed << std::setprecision(2) << std::setw(15);
 
-    Value nnue = network.evaluate(pos, *accumulators, *caches);
+    i32   rawError;
+    Value nnue = network.evaluate(pos, *accumulators, *caches, &rawError);
     Value s_v  = scale_evaluation(nnue, pos);  // requires stm perspective
 
     ss << "NNUE evaluation          " << nnue << " (side to move, internal units)\n";
+    ss << "NNUE expected error     " << std::noshowpos << double(rawError) / NNUE::ErrorOne
+       << std::showpos << " (in expected score)\n";
 
     nnue = pos.side_to_move() == WHITE ? nnue : -nnue;
     s_v  = pos.side_to_move() == WHITE ? s_v : -s_v;
