@@ -381,6 +381,23 @@ class AffineTransform {
             vec_t               sum0      = vec_setzero();
             const auto          row0      = reinterpret_cast<const vec_t*>(&weights[0]);
 
+    #if defined(USE_AVX512ICL)
+            // The first half is ready before the second hidden layer. Accumulate it
+            // early and keep the two late dot products independent on Zen 4.
+            if constexpr (NumChunks == 4)
+            {
+                vec_t sum1 = vec_setzero();
+                vec_t sum2 = vec_setzero();
+                vec_add_dpbusd_32(sum0, inputVector[0], row0[0]);
+                vec_add_dpbusd_32(sum0, inputVector[1], row0[1]);
+                vec_add_dpbusd_32(sum1, inputVector[2], row0[2]);
+                vec_add_dpbusd_32(sum2, inputVector[3], row0[3]);
+                sum0 = _mm256_add_epi32(sum0, _mm256_add_epi32(sum1, sum2));
+                output[0] = vec_hadd(sum0, biases[0]);
+                return;
+            }
+    #endif
+
             for (int j = 0; j < int(NumChunks); ++j)
             {
                 const vec_t in = inputVector[j];
