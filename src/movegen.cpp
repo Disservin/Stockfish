@@ -18,6 +18,7 @@
 
 #include "movegen.h"
 
+#include <array>
 #include <cassert>
 #include <initializer_list>
 
@@ -38,6 +39,27 @@ namespace {
 template<Direction offset>
 inline Move* splat_pawn_moves(Move* moveList, Bitboard to_bb) {
     assert(popcount(to_bb) <= 8);  // <= 8 pawns per side
+
+    if constexpr (offset == 2 * NORTH || offset == 2 * SOUTH)
+    {
+        // Double pushes land on one rank. Its file mask selects complete moves.
+        constexpr Rank rank = offset == 2 * NORTH ? RANK_4 : RANK_5;
+        alignas(16) static constexpr auto pushes = [] {
+            std::array<u16, FILE_NB> moves{};
+            for (int i = 0; i < FILE_NB; ++i)
+            {
+                const Square to = make_square(File(i), rank);
+                moves[i]        = Move(to - offset, to).raw();
+            }
+            return moves;
+        }();
+
+        assert(!(to_bb & ~rank_bb(rank)));
+        const auto mask = __mmask8(to_bb >> make_square(FILE_A, rank));
+        const auto all  = _mm_load_si128(reinterpret_cast<const __m128i*>(pushes.data()));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(moveList), _mm_maskz_compress_epi16(mask, all));
+        return moveList + popcount(to_bb);
+    }
 
     const __m128i toSquares =
       _mm_cvtepi8_epi16(_mm512_castsi512_si128(_mm512_maskz_compress_epi8(to_bb, AllSquares)));
