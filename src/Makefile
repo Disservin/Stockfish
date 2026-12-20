@@ -150,7 +150,12 @@ ifeq ($(ARCH),)
    ARCH = native
 endif
 
+ifeq ($(MAKELEVEL),0)
+   export NATIVE_BUILD := no
+endif
+
 ifeq ($(ARCH), native)
+   export NATIVE_BUILD := yes
    override ARCH := $(shell "$(SHELL)" ../scripts/get_native_properties.sh | cut -d " " -f 1)
 endif
 
@@ -879,6 +884,14 @@ ifeq ($(pext),yes)
 	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
 		CXXFLAGS += -mbmi2
 	endif
+endif
+
+### 3.7.1 Tune for the host processor in native builds, if the compiler supports it
+### and the user did not select a specific CPU.
+ifeq ($(NATIVE_BUILD),yes)
+ifeq ($(filter -mtune=% -mcpu=%,$(CXXFLAGS)),)
+	CXXFLAGS += $(shell $(CXX) -Werror -mtune=native -E -x c++ /dev/null >/dev/null 2>&1 && echo -mtune=native)
+endif
 endif
 
 ### Syzygy tablebases
