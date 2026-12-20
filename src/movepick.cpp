@@ -431,6 +431,17 @@ ExtMove* MovePicker::generate_and_score() {
 
     const MoveList<Type> ml(pos);  // move generation
 
+#ifdef USE_AVX512ICL
+    // A lone move needs no ordering. GOOD_CAPTURE still uses its score to
+    // set the SEE threshold, and quiet moves use theirs for classification.
+    if constexpr (Type == CAPTURES || Type == EVASIONS)
+        if (ml.size() == 1 && first_stage != GOOD_CAPTURE)
+        {
+            *cur = *ml.begin();
+            return cur + 1;
+        }
+#endif
+
     [[maybe_unused]] const Bitboard threats =
       Type == CAPTURES && ml.size() ? pos.threats_by(ALL_PIECES) : 0;
 
