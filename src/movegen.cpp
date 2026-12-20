@@ -33,6 +33,61 @@ namespace Stockfish {
 
 namespace {
 
+#if defined(USE_AVX512ICL) && defined(USE_PEXT)
+// A bishop uses one lookup. Splitting a rook into rank and file reduces
+// its table from 102400 entries to 5120, at the cost of one more lookup.
+struct SliderEntry {
+    Bitboard        blockers;
+    const Bitboard* attacks;
+
+    Bitboard lookup(Bitboard occupied) const {
+        return attacks[pext(occupied, blockers)];
+    }
+};
+
+struct SliderTable {
+    struct Rays {
+        SliderEntry diagonals, rank, file;
+    };
+    Rays entries[SQUARE_NB];
+
+    // 5248 bishop occupancies. Each orthogonal line has six interior
+    // squares at the edge and five elsewhere, excluding the origin.
+    static constexpr usize LineSize = 8 * (2 * 64 + 6 * 32);
+    Bitboard               attacks[5248 + 2 * LineSize];
+
+    SliderTable();
+};
+
+SliderTable::SliderTable() {
+    auto* next = attacks;
+    for (Square sq = SQ_A1; sq <= SQ_H8; ++sq)
+    {
+        // Occupying the end of a ray cannot change its attack set.
+        const auto edges = ((Rank1BB | Rank8BB) & ~rank_bb(sq))
+                         | ((FileABB | FileHBB) & ~file_bb(sq));
+        const auto build = [&](PieceType pt, Bitboard rays) {
+            const Bitboard    blockers = rays & ~edges;
+            const SliderEntry entry{blockers, next};
+
+            // Enumerating subsets in ascending order gives the PEXT index.
+            Bitboard occ = 0;
+            do
+            {
+                *next++ = Attacks::sliding_attack(pt, sq, occ) & rays;
+                occ     = (occ - blockers) & blockers;
+            } while (occ);
+            return entry;
+        };
+        entries[sq] = {build(BISHOP, Attacks::PseudoAttacks[BISHOP][sq]),
+                       build(ROOK, rank_bb(sq) ^ sq), build(ROOK, file_bb(sq) ^ sq)};
+    }
+    assert(next == attacks + std::size(attacks));
+}
+
+alignas(64) const SliderTable Sliders;
+#endif
+
 #if defined(USE_AVX512ICL)
 
 template<Direction offset>
@@ -190,6 +245,21 @@ Move* generate_pawn_moves(const Position& pos, Move* moveList, Bitboard target) 
 
 
 template<PieceType Pt>
+inline Bitboard move_targets(Square from, Bitboard occupied) {
+#if defined(USE_AVX512ICL) && defined(USE_PEXT)
+    const auto& rays = Sliders.entries[from];
+    if constexpr (Pt == BISHOP)
+        return rays.diagonals.lookup(occupied);
+    if constexpr (Pt == ROOK)
+        return rays.rank.lookup(occupied) | rays.file.lookup(occupied);
+    if constexpr (Pt == QUEEN)
+        return rays.diagonals.lookup(occupied) | rays.rank.lookup(occupied)
+             | rays.file.lookup(occupied);
+#endif
+    return Attacks::attacks_bb(Pt, from, occupied);
+}
+
+template<PieceType Pt>
 Move* generate_moves(const Position& pos, Move* moveList, Bitboard target, Color us) {
 
     static_assert(Pt != KING && Pt != PAWN, "Unsupported piece type in generate_moves()");
@@ -201,7 +271,7 @@ Move* generate_moves(const Position& pos, Move* moveList, Bitboard target, Color
     while (bb)
     {
         Square   from = pop_lsb(bb);
-        Bitboard b    = Attacks::attacks_bb(Pt, from, pos.pieces()) & target;
+        Bitboard b    = move_targets<Pt>(from, pos.pieces()) & target;
 
         moveList = splat_moves(moveList, from, b);
     }
@@ -212,7 +282,7 @@ Move* generate_moves(const Position& pos, Move* moveList, Bitboard target, Color
         while (bb)
         {
             Square   from = pop_lsb(bb);
-            Bitboard b    = Attacks::attacks_bb(Pt, from, pos.pieces()) & target;
+            Bitboard b    = move_targets<Pt>(from, pos.pieces()) & target;
             b &= Attacks::line_bb(ksq, from);
 
             moveList = splat_moves(moveList, from, b);
