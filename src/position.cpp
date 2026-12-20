@@ -1346,6 +1346,10 @@ void update_piece_threats_on_move(
         write_multiple_dirties<true, true>(dst_squares, dst_pieces, dst_incoming, pc, to, dts);
     }
 
+    // A move with no slider discoveries on either square needs no list writes.
+    if (!(src_discoveries | dst_discoveries))
+        return;
+
     write_slider_dirties<false>(src_squares, src_pieces, src_sliders & src_discoveries,
                                 src_victims & src_discoveries, dts);
     write_slider_dirties<true>(dst_squares, dst_pieces, dst_sliders & dst_discoveries,
