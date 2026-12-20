@@ -596,7 +596,12 @@ sf_always_inline Tile apply_combined_features(IndexType                         
     return apply_odd_features(j, acc, oddRemoved, oddAdded);
 }
 
+// GCC's partial redundancy elimination splits the live ranges of the tile
+// registers across feature loops, forcing copies and spills on AVX-512.
 template<int RemovedCount, int AddedCount>
+#if defined(USE_AVX512ICL) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-pre")))
+#endif
 void apply_combined(Color                              perspective,
                     const FeatureTransformer&          featureTransformer,
                     const AccumulatorState&            from,
