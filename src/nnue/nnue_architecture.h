@@ -86,6 +86,10 @@ struct NetworkArchitecture {
             && fc_2.read_parameters(stream);
     }
 
+#if defined(USE_AVX512ICL) && defined(__GNUC__) && !defined(__clang__)
+    // Keep the six VNNI accumulators in place across sparse input iterations.
+    __attribute__((optimize("no-tree-pre")))
+#endif
     i32 propagate(const TransformedFeatureType* transformedFeatures,
                   const NNZInfo<L1>&            nnzInfo) const {
         struct alignas(CacheLineSize) Buffer {
