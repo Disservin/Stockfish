@@ -93,13 +93,15 @@ static void append_indices_impl(Color perspective,
         const int n = popcount(partners);
         assert(n <= 16);
 
+        // Select the changed pawn from the same oriented IDs as its partners.
+        const __m512i square = _mm512_set1_epi8(i8(a));
         for (usize i = 0; i < N; ++i)
         {
-            const Bitboard enemy = (perspective ^ i) == WHITE ? pawnsB : pawnsW;
-            const u16      aId   = u16(((u8(a) ^ orientation[i]) - 8) + ((enemy & a) ? 48 : 0));
-            const __m256i  pids  = _mm256_cvtepu8_epi16(
+            const __m256i aIds = _mm256_cvtepu8_epi16(
+              _mm512_castsi512_si128(_mm512_permutexvar_epi8(square, ids[i])));
+            const __m256i pids = _mm256_cvtepu8_epi16(
               _mm512_castsi512_si128(_mm512_maskz_compress_epi8(partners, ids[i])));
-            const __m256i feats = pp_idx_epi16(_mm256_set1_epi16(aId), pids);
+            const __m256i feats = pp_idx_epi16(aIds, pids);
             // Position::set material limits bound refresh lists to 232 entries:
             // 80 + 8 * (16 - P) + 2 * P + P * (P - 1) / 2, for P <= 16 pawns.
             // Updates have at most 96 threats + 120 pairs. Both fit in 256 entries
