@@ -299,6 +299,26 @@ class AffineTransform {
 
             IndexType i = 0;
     #if defined(USE_VNNI) || defined(USE_NEON_DOTPROD)
+        #if defined(USE_AVX512ICL)
+            // Share one 128-bit broadcast across four dwords. Lane-local shuffles
+            // avoid extracting individual dwords from the packed activations.
+            UNROLLED_FOR (; i + 3 < NumChunks; i += 4)
+            {
+                const vec_t group = _mm512_broadcast_i32x4(
+                  _mm_loadu_si128(reinterpret_cast<const __m128i*>(input + i * sizeof(i32))));
+                const vec_t inputs[] = {_mm512_shuffle_epi32(group, _MM_PERM_AAAA),
+                                        _mm512_shuffle_epi32(group, _MM_PERM_BBBB),
+                                        _mm512_shuffle_epi32(group, _MM_PERM_CCCC),
+                                        _mm512_shuffle_epi32(group, _MM_PERM_DDDD)};
+                UNROLLED_FOR (IndexType j = 0; j < 4; ++j)
+                {
+                    const auto col =
+                      reinterpret_cast<const vec_t*>(&weights[(i + j) * OutputDimensions * 4]);
+                    UNROLLED_FOR (IndexType k = 0; k < NumAccums; ++k)
+                        vec_add_dpbusd_32(acc[k + (j % 2) * NumAccums], inputs[j], col[k]);
+                }
+            }
+        #endif
             for (; i < NumChunks; i += 2)
             {
                 const vec_t in0 = vec_load_32(input + i * sizeof(i32));
