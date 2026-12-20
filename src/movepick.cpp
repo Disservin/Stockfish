@@ -312,6 +312,28 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
         return;
 
 #ifdef USE_AVX512ICL
+    // Short capture lists fit in registers. Preserve generation order on ties.
+    if (limit == std::numeric_limits<int>::min() && end - begin <= 4)
+    {
+        auto compare = [begin](int i, int j) {
+            if (begin[i].value < begin[j].value)
+                std::swap(begin[i], begin[j]);
+        };
+        compare(0, 1);
+        if (end - begin >= 3)
+        {
+            compare(1, 2);
+            compare(0, 1);
+        }
+        if (end - begin == 4)
+        {
+            compare(2, 3);
+            compare(1, 2);
+            compare(0, 1);
+        }
+        return;
+    }
+
     if (limit != std::numeric_limits<int>::min() && end - begin <= 64)
     {
         route_quiets(begin, int(end - begin), limit);
