@@ -901,7 +901,8 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     // ones which are going to be recalculated from scratch anyway
     std::memcpy(st, previousSt, offsetof(StateInfo, key));
 
-    Key k = previousSt->key ^ Zobrist::side;
+    Key k        = previousSt->key ^ Zobrist::side;
+    Key minorKey = previousSt->minorPieceKey;
 
     // Increment ply counters. In particular, rule50 will be reset to zero later on
     // in case of a capture or a pawn move.
@@ -982,7 +983,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
             st->nonPawnKey[them] ^= Zobrist::psq[captured][capsq];
 
             if (type_of(captured) <= BISHOP)
-                st->minorPieceKey ^= Zobrist::psq[captured][capsq];
+                minorKey ^= Zobrist::psq[captured][capsq];
         }
 
         dp.remove_pc = captured;
@@ -1062,7 +1063,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
             st->nonPawnKey[us] ^= Zobrist::psq[promotion][to];
 
             if (pt <= BISHOP)
-                st->minorPieceKey ^= Zobrist::psq[promotion][to];
+                minorKey ^= Zobrist::psq[promotion][to];
 
             // Update material
             st->nonPawnMaterial[us] += PieceValue[promotion];
@@ -1081,11 +1082,12 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
         st->nonPawnKey[us] ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
 
         if (type_of(pc) <= BISHOP)
-            st->minorPieceKey ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+            minorKey ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
     }
 
-    // Update the key with the final value
+    // Update the keys with the final value
     st->key = k;
+    st->minorPieceKey     = minorKey;
 
     // Switch side before prefetching to get correct history entries
     sideToMove = ~sideToMove;
@@ -1636,7 +1638,7 @@ void Position::do_null_move() {
 
     // Remaining fields are recomputed, invalidated or overwritten below.
     std::memcpy(st, previousSt, offsetof(StateInfo, blockersForKing));
-    st->piecePlacement = previousSt->piecePlacement;
+    st->minorPieceKey = previousSt->minorPieceKey;
 
 
     if (st->epSquare != SQ_NONE)

@@ -85,26 +85,28 @@ struct PVMoves: public ValueList<Move, MAX_PLY + 1> {
 // Stack struct keeps track of the information we need to remember from nodes
 // shallower and deeper in the tree during the search. Each search thread has
 // its own array of Stack objects, indexed by the current ply.
-struct Stack {
+struct alignas(64) Stack {
     PVMoves*                  pv;
     PieceToHistory*           continuationHistory;
     PieceToCorrectionHistory* continuationCorrectionHistory;
     CaptureHistoryEntry*      captureEntry;
-    int                       ply;
     Move                      currentMove;
     Move                      excludedMove;
     Value                     staticEval;
     int                       statScore;
-    int                       moveCount;
+    Value                     evalRecord;
+    u16                       cutoffCnt;
+    i16                       ply;
+    i16                       moveCount;
+    i16                       reduction;
+    i16                       priorNMPFailHigh;
     bool                      inCheck;
     bool                      ttPv;
     bool                      ttHit;
     bool                      followPV;
-    int                       cutoffCnt;
-    int                       reduction;
-    int                       priorNMPFailHigh;
-    Value                     evalRecord;
 };
+
+static_assert(sizeof(Stack) == 64);
 
 
 // RootMove struct is used for moves at the root of the tree. For each root move
@@ -313,7 +315,7 @@ class Worker {
     CapturePieceToHistory         captureHistory;
     ContinuationCorrectionHistory continuationCorrectionHistory;
 
-    TTMoveHistory    ttMoveHistory;
+    alignas(64) TTMoveHistory ttMoveHistory;
     SharedHistories& sharedHistory;
     ContinuationHistory (&continuationHistory)[2][2];
 
@@ -349,31 +351,33 @@ class Worker {
 
     Value evaluate(const Position&);
 
-    LimitsType limits;
-
-    usize              pvIdx, pvLast;
-    RelaxedAtomic<u64> nodes, tbHits, bestMoveChanges;
-    int                selDepth, nmpMinPly;
-
-    Position  rootPos;
-    RootMoves rootMoves;
-    Depth     rootDepth;
-    bool      seekMate = false;
-
-    PVMoves lastIterationIdxPV;
-
-    usize                     threadIdx, numaThreadIdx, numaTotal;
-    NumaReplicatedAccessToken numaAccessToken;
+    // What every node reads comes first, in the cache line of sharedHistory and the next one
+    RelaxedAtomic<u64>                                       nodes;
+    ThreadPool&                                              threads;
+    TranspositionTable&                                      tt;
+    const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
+    usize                                                    threadIdx;
 
     // The main thread has a SearchManager, the others have a nullptr
     std::unique_ptr<SearchManager> manager;
 
     Tablebases::Config tbConfig;
+    int                selDepth, nmpMinPly;
+    Depth              rootDepth;
+    bool               seekMate = false;
+    usize              pvIdx, pvLast;
 
-    const OptionsMap&                                        options;
-    ThreadPool&                                              threads;
-    TranspositionTable&                                      tt;
-    const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
+    RelaxedAtomic<u64> tbHits, bestMoveChanges;
+
+    LimitsType limits;
+    RootMoves  rootMoves;
+    Position   rootPos;
+    PVMoves    lastIterationIdxPV;
+
+    usize                     numaThreadIdx, numaTotal;
+    NumaReplicatedAccessToken numaAccessToken;
+
+    const OptionsMap& options;
 
     // The replica of this thread's NUMA node, so that evaluate() needs no lookup
     const Eval::NNUE::Network* localNetwork;

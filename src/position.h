@@ -41,12 +41,11 @@ struct SharedHistories;
 // its previous state when we retract a move. Whenever a move is made on the
 // board (by calling Position::do_move), a StateInfo object must be passed.
 
-struct StateInfo {
+struct alignas(64) StateInfo {
 
-    // Copied when making a move
+    // First cache line: copied when making a move
     Key    materialKey;
     Key    pawnKey;
-    Key    minorPieceKey;
     Key    nonPawnKey[COLOR_NB];
     Value  nonPawnMaterial[COLOR_NB];
     int    castlingRights;
@@ -54,17 +53,25 @@ struct StateInfo {
     u16    repWindow;
     Square epSquare;
 
-    // Not copied when making a move (will be recomputed anyhow)
-    Key                key;
+    // Recomputed by every move, but read together with the fields above
+    Piece capturedPiece;
+    int   repetition;
+
+    // Not copied when making a move (will be recomputed anyhow). A null move keeps the
+    // fields up to and including piecePlacement.
+    alignas(64) Key key;
     Bitboard           checkersBB;
+    std::array<u8, 32> piecePlacement;
     Bitboard           blockersForKing[COLOR_NB];
-    Bitboard           pinners[COLOR_NB];
     Bitboard           checkSquares[PIECE_TYPE_NB];
     Bitboard           threats[PIECE_TYPE_NB];
-    Piece              capturedPiece;
-    int                repetition;
-    std::array<u8, 32> piecePlacement;
+    Bitboard           pinners[COLOR_NB];
+
+    // Copied when making a move, on its own: the first cache line is full
+    Key minorPieceKey;
 };
+
+static_assert(offsetof(StateInfo, key) == 64 && offsetof(StateInfo, checkSquares) == 128);
 
 // This error should be used whenever a position is suspected to be unsupported
 // by the engine. In particular positions that may cause hard errors like segmentation fault.
@@ -203,21 +210,21 @@ class Position {
     template<bool AfterMove = false>
     Key adjust_key50(Key k) const;
 
-    // Data members
-    std::array<Piece, SQUARE_NB>        board;
+    // Data members. What every node needs lies in the first four cache lines.
+    alignas(64) std::array<Piece, SQUARE_NB> board;
     std::array<Bitboard, PIECE_TYPE_NB> byTypeBB;
     std::array<Bitboard, COLOR_NB>      byColorBB;
 
-    int        pieceCount[PIECE_NB];
-    int        castlingRightsMask[SQUARE_NB];
-    Square     castlingRookSquare[CASTLING_RIGHT_NB];
-    Bitboard   castlingPath[CASTLING_RIGHT_NB];
+    StateInfo* st;
     int        gamePly;
+    u16        stateIdx;
     Color      sideToMove;
     bool       chess960;
+    u8         pieceCount[PIECE_NB];
+    Square     castlingRookSquare[CASTLING_RIGHT_NB];
+    u8         castlingRightsMask[SQUARE_NB];
+    Bitboard   castlingPath[CASTLING_RIGHT_NB];
     Dirties    scratchDirties;
-    u16        stateIdx;
-    StateInfo* st;
     StateInfo  stateInfos[MAX_HIST];
 };
 
