@@ -118,18 +118,20 @@ class Position {
     Square castling_rook_square(CastlingRights cr) const;
 
     // Checking
-    void     ensure_check_info() const;
-    Bitboard checkers() const;
-    Bitboard blockers_for_king(Color c) const;
-    Bitboard check_squares(PieceType pt) const;
-    Bitboard pinners(Color c) const;
+    void            ensure_check_info() const;
+    Bitboard        checkers() const;
+    Bitboard        blockers_for_king(Color c) const;
+    Bitboard        check_squares(PieceType pt) const;
+    const Bitboard* all_check_squares() const;
+    Bitboard        pinners(Color c) const;
 
     // Attacks to/from a given square
-    Bitboard attackers_to(Square s) const;
-    Bitboard attackers_to(Square s, Bitboard occupied) const;
-    void     update_slider_blockers(Color c) const;
-    Bitboard xattacks_by(PieceType pt, Color c, Bitboard occupied) const;
-    Bitboard threats_by(PieceType pt) const;
+    Bitboard        attackers_to(Square s) const;
+    Bitboard        attackers_to(Square s, Bitboard occupied) const;
+    void            update_slider_blockers(Color c) const;
+    Bitboard        xattacks_by(PieceType pt, Color c, Bitboard occupied) const;
+    Bitboard        threats_by(PieceType pt) const;
+    const Bitboard* all_threats() const;
 
     // Properties of moves
     bool  legal(Move m) const;
@@ -353,6 +355,18 @@ inline Bitboard Position::pinners(Color c) const {
 inline Bitboard Position::check_squares(PieceType pt) const {
     assert(st->checkSquares[KNIGHT]);
     return st->checkSquares[pt];
+}
+
+// The arrays behind check_squares() and threats_by(), indexed by piece type
+inline const Bitboard* Position::all_check_squares() const {
+    assert(st->checkSquares[KNIGHT]);
+    return st->checkSquares;
+}
+
+inline const Bitboard* Position::all_threats() const {
+    if (!st->threats[ALL_PIECES])
+        compute_threats();
+    return st->threats;
 }
 
 inline Key Position::key() const { return adjust_key50(st->key); }

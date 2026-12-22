@@ -52,6 +52,10 @@ enum Stages : i8 {
 
 namespace {
 
+// Weights of the order of quiet moves, used by both versions of the scoring below
+constexpr int LesserWeight = 20;  // times the piece: attacked by a lesser piece
+constexpr int CheckBonus   = 16384;
+
 // Fold the move-ordering weights into the lookup tables at compile time.
 template<int Scale>
 constexpr auto ScaledPieceValue = [] {
@@ -106,12 +110,6 @@ struct MoveSorter {
 
     #ifdef USE_AVX512ICL
 
-//           Original scored ExtMove array
-//                         |
-//               Load and deinterleave
-//                         |
-//          +--------------+--------------+
-//          |                             |
 //   Original moves                Original scores
 //          |                             |
 //          |                   Compare against limit
@@ -136,9 +134,7 @@ struct MoveSorter {
 //                           |
 //               Permute moves and scores
 //                           |
-//                  Reinterleave records
-//                           |
-//                 Original array updated
+//                Interleave and write records
 
 template<int Length, int Step = Length / 2>
 sf_always_inline __m512i merge_quiet_keys(__m512i x) {
@@ -161,36 +157,29 @@ sf_always_inline __m512i merge_quiet_keys(__m512i x) {
         return result;
 }
 
-void route_quiets(ExtMove* dst, int n, int limit) {
+// Writes the moves to dst, those with a score of at least limit first and in descending order
+void route_quiets(ExtMove* dst, const __m512i* moves, const __m512i* scores, int n, int limit) {
     static_assert(sizeof(ExtMove) == 8);
     // Warning: ensure ExtMove[0:15] is data and ExtMove[32:63] is value
 
-    assert(1 < n && n <= 64);
+    assert(n <= 64);
 
-    __m512i         scores[4]{}, moves[4]{};
     alignas(64) int keys[64 + 16];
     u64             selected = 0;
     int             count    = 0;
 
     const __m512i lanes = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(AllSquares));
-    const __m512i odd   = _mm512_slli_epi32(lanes, 1);
-    const __m512i even  = _mm512_add_epi32(odd, _mm512_set1_epi32(1));
 
     for (int i = 0; i < n; i += 16)
     {
         const __m512i index = _mm512_add_epi32(lanes, _mm512_set1_epi32(i));
         const u16     valid = _mm512_cmplt_epi32_mask(index, _mm512_set1_epi32(n));
-        const __m512i lo    = _mm512_maskz_loadu_epi64(u8(valid), dst + i);
-        const __m512i hi =
-          _mm512_maskz_loadu_epi64(u8(_kshiftri_mask16(valid, 8)), dst + std::min(i + 8, n));
-        moves[i / 16]      = _mm512_permutex2var_epi32(lo, odd, hi);
-        const __m512i v    = _mm512_permutex2var_epi32(lo, even, hi);
-        const u16     keep = _mm512_mask_cmpge_epi32_mask(valid, v, _mm512_set1_epi32(limit));
-        scores[i / 16]     = v;
+        const __m512i v     = scores[i / 16];
+        const u16     keep  = _mm512_mask_cmpge_epi32_mask(valid, v, _mm512_set1_epi32(limit));
         selected |= u64(keep) << i;
 
-        // The maximum possible quiet move score is 624000 thus every key fits
-        // in the 32-bit range (64 * 624000 + 63 ~= 40M).
+        // The maximum possible quiet move score is below 1000000 thus every key fits
+        // in the 32-bit range (64 * 1000000 + 63 ~= 64M).
         const __m512i key = _mm512_sub_epi32(_mm512_slli_epi32(v, 6), index);
         _mm512_storeu_si512(keys + count, _mm512_maskz_compress_epi32(keep, key));
         count += popcount(keep);
@@ -340,14 +329,6 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
         return;
     }
 
-#ifdef USE_AVX512ICL
-    if (limit != std::numeric_limits<int>::min() && end - begin <= 64)
-    {
-        route_quiets(begin, int(end - begin), limit);
-        return;
-    }
-#endif
-
     ExtMove *sortedEnd = begin, *p = begin;
 
 #ifdef USE_AVX512
@@ -454,6 +435,96 @@ class QuietRows {
    private:
     alignas(64) int rows[KING + 1][SQUARE_NB];
 };
+
+#ifdef USE_AVX512ICL
+// The same sums for the vector code, in the order in which the unpack instructions leave them
+struct alignas(64) QuietSums {
+    using Row     = MultiArray<StatsEntry<i16, 30000, true>, SQUARE_NB>;
+    using PawnRow = MultiArray<StatsEntry<i16, 8192, true>, SQUARE_NB>;
+
+    int rows[PIECE_TYPE_NB * SQUARE_NB];
+
+    // Place of a square in its row
+    static constexpr auto Slots = [] {
+        std::array<u8, SQUARE_NB> slots{};
+        for (int s = 0; s < SQUARE_NB; ++s)
+            slots[s] = u8((s & 35) | ((s & 4) << 2) | ((s & 24) >> 1));
+        return slots;
+    }();
+
+    sf_always_inline void sum(PieceType      pt,
+                              const PawnRow& ph,
+                              const Row&     c0,
+                              const Row&     c1,
+                              const Row&     c2,
+                              const Row&     c3,
+                              const Row&     c5) {
+        static_assert(sizeof(Row) == 2 * SQUARE_NB && sizeof(PawnRow) == 2 * SQUARE_NB);
+
+        const auto load = [](const auto& row, int i) {
+            return _mm512_loadu_si512(reinterpret_cast<const char*>(&row) + 64 * i);
+        };
+
+        const __m512i twoOne = _mm512_set1_epi32(0x00010002);
+        const __m512i oneOne = _mm512_set1_epi16(1);
+
+        UNROLLED_FOR (int i = 0; i < 2; ++i)
+        {
+            const __m512i vp = load(ph, i), v0 = load(c0, i), v1 = load(c1, i);
+            const __m512i v2 = load(c2, i), v3 = load(c3, i), v5 = load(c5, i);
+
+            __m512i lo = _mm512_madd_epi16(_mm512_unpacklo_epi16(vp, v0), twoOne);
+            __m512i hi = _mm512_madd_epi16(_mm512_unpackhi_epi16(vp, v0), twoOne);
+            lo         = _mm512_dpwssd_epi32(lo, _mm512_unpacklo_epi16(v1, v2), oneOne);
+            hi         = _mm512_dpwssd_epi32(hi, _mm512_unpackhi_epi16(v1, v2), oneOne);
+            lo         = _mm512_dpwssd_epi32(lo, _mm512_unpacklo_epi16(v3, v5), oneOne);
+            hi         = _mm512_dpwssd_epi32(hi, _mm512_unpackhi_epi16(v3, v5), oneOne);
+
+            _mm512_store_si512(&rows[SQUARE_NB * pt + 32 * i], lo);
+            _mm512_store_si512(&rows[SQUARE_NB * pt + 32 * i + 16], hi);
+        }
+    }
+};
+
+// Turns masks[0..7] round: byte s of the result has bit 7 - i if square s is in masks[i]
+sf_always_inline __m512i masks_by_square(__m512i masks) {
+    static constexpr auto ByRank = [] {
+        std::array<u8, 64> index{};
+        for (int i = 0; i < 64; ++i)
+            index[i] = u8(8 * (i % 8) + i / 8);
+        return index;
+    }();
+
+    const __m512i ranks = _mm512_permutexvar_epi8(_mm512_loadu_si512(ByRank.data()), masks);
+    return _mm512_gf2p8affine_epi64_epi8(_mm512_set1_epi64(0x8040201008040201), ranks, 0);
+}
+
+// A table with one entry per piece, the same for both colors
+template<typename F>
+constexpr auto by_piece(F f) {
+    std::array<int, PIECE_NB> table{};
+    for (int pc = 0; pc < PIECE_NB; ++pc)
+        table[pc] = f(pc & 7);
+    return table;
+}
+
+constexpr int mask_bit(int pt) { return 1 << (7 - pt); }
+
+alignas(64) constexpr auto RowStart = by_piece([](int pt) { return SQUARE_NB * pt; });
+template<int Weight>
+alignas(64) constexpr auto PieceWeight = by_piece([](int pt) {
+    return pt <= QUEEN ? Weight * PieceValue[pt] : 0;
+});
+alignas(64) constexpr auto CheckBit    = by_piece([](int pt) {
+    return pt >= PAWN && pt <= QUEEN ? mask_bit(pt) : 0;
+});
+alignas(64) constexpr auto LesserBits  = by_piece([](int pt) {
+    return pt == KNIGHT || pt == BISHOP ? mask_bit(PAWN)
+          : pt == ROOK                   ? mask_bit(PAWN) | mask_bit(KNIGHT) | mask_bit(BISHOP)
+          : pt == QUEEN ? mask_bit(PAWN) | mask_bit(KNIGHT) | mask_bit(BISHOP) | mask_bit(ROOK)
+                        : 0;
+});
+#endif
 
 }  // namespace
 
@@ -576,14 +647,14 @@ ExtMove* MovePicker::generate_and_score() {
             // penalty for moving to a square threatened by a lesser piece
             // or bonus for escaping an attack by a lesser piece.
             const int delta = bool(threatByLesser[pt] & from) - bool(threatByLesser[pt] & to);
-            value += ScaledPieceValue<20>[pt] * delta;
+            value += ScaledPieceValue<LesserWeight>[pt] * delta;
 
             if (lph)
                 value += 8 * (*lph)[m.raw()] / (1 + ply);
 
             // bonus for checks
             if ((pos.check_squares(pt) & to) && pos.see_ge(m, -75))
-                value += 16384;
+                value += CheckBonus;
 
             m.value = value;
         }
@@ -598,6 +669,111 @@ ExtMove* MovePicker::generate_and_score() {
     }
     return it;
 }
+
+#ifdef USE_AVX512ICL
+// Generates all quiet moves, gives them the same scores as generate_and_score<QUIETS>(),
+// 16 at a time, and sorts those with at least the given score. Not for the plies that use
+// the low ply history.
+ExtMove* MovePicker::generate_quiets(int limit) {
+
+    assert(ply >= LOW_PLY_HISTORY_SIZE);
+
+    const Color    us       = pos.side_to_move();
+    const auto&    pawnHist = sharedHistory->pawn_entry(pos);
+
+    // The six [piece][to] tables are summed up row by row for every type of piece there is.
+    // This touches each cache line once and lets the CPU load all of them at the same time.
+    QuietSums sums;
+    for (PieceType pt = PAWN; pt <= KING; ++pt)
+        if (pos.pieces(us, pt))
+        {
+            const Piece pc = make_piece(us, pt);
+            sums.sum(pt, pawnHist[pc], (*continuationHistory[0])[pc], (*continuationHistory[1])[pc],
+                     (*continuationHistory[2])[pc], (*continuationHistory[3])[pc],
+                     (*continuationHistory[5])[pc]);
+        }
+
+    const MoveList<QUIETS> ml(pos);
+    const int              n = int(ml.size());
+
+    const auto table = [](const auto& t) { return _mm512_load_si512(t.data()); };
+
+    // One byte for every square. Threats: bit 7 for all pieces, the next ones for each type.
+    const int*    mainHist   = reinterpret_cast<const int*>(&(*mainHistory)[us]);
+    const __m512i board      = _mm512_loadu_si512(pos.piece_array().data());
+    const __m512i threats    = masks_by_square(_mm512_loadu_si512(pos.all_threats()));
+    const __m512i slots      = _mm512_loadu_si512(QuietSums::Slots.data());
+
+    const __m512i checks = masks_by_square(_mm512_loadu_si512(pos.all_check_squares()));
+
+    __m512i list[MAX_MOVES / 16], scores[MAX_MOVES / 16];
+
+    for (int i = 0; i < n; i += 16)
+    {
+        const u16     valid = u16(_bzhi_u32(0xFFFF, std::min(n - i, 16)));
+        const __m512i zero  = _mm512_setzero_si512();
+        const __m512i m     = _mm512_cvtepu16_epi32(
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ml.begin() + i)));
+
+        // Byte lookups use the lowest six bits of an index, those of 16 numbers the lowest four
+        const auto byte = [](__m512i index, __m512i bytes) {
+            return _mm512_maskz_permutexvar_epi8(0x1111111111111111, index, bytes);
+        };
+
+        const __m512i from        = _mm512_srli_epi32(m, Move::FromSqShift);
+        const __m512i pc          = byte(from, board);
+        const __m512i threatsTo   = byte(m, threats);
+        const __m512i threatsFrom = byte(from, threats);
+
+        const __m512i cell =
+          _mm512_ternarylogic_epi32(_mm512_permutexvar_epi32(pc, table(RowStart)),
+                                    _mm512_permutexvar_epi8(m, slots), _mm512_set1_epi32(63), 0xF8);
+
+        // histories
+        __m512i       value = _mm512_mask_i32gather_epi32(zero, valid, cell, sums.rows, 4);
+        const __m512i main  = _mm512_mask_i32gather_epi32(zero, valid, m, mainHist, 2);
+        value = _mm512_add_epi32(value, _mm512_srai_epi32(_mm512_slli_epi32(main, 16), 15));
+
+        // penalty for moving to a square threatened by a lesser piece
+        // or bonus for escaping an attack by a lesser piece.
+        const __m512i lesser = _mm512_permutexvar_epi32(pc, table(LesserBits));
+        const __m512i weight = _mm512_permutexvar_epi32(pc, table(PieceWeight<LesserWeight>));
+        value =
+          _mm512_mask_sub_epi32(value, _mm512_test_epi32_mask(threatsTo, lesser), value, weight);
+        value =
+          _mm512_mask_add_epi32(value, _mm512_test_epi32_mask(threatsFrom, lesser), value, weight);
+
+        // bonus for checks that do not lose material
+        const u32 giving =
+          valid
+          & _mm512_test_epi32_mask(byte(m, checks), _mm512_permutexvar_epi32(pc, table(CheckBit)));
+        if (giving)
+        {
+            u32 good = 0;
+            for (u32 b = giving; b; b &= b - 1)
+            {
+                const int k = lsb(b);
+                good |= u32(pos.see_ge(ml.begin()[i + k], -75)) << k;
+            }
+            value = _mm512_mask_add_epi32(value, u16(good), value, _mm512_set1_epi32(CheckBonus));
+        }
+
+        list[i / 16]   = m;
+        scores[i / 16] = value;
+    }
+
+    if (n <= 64)
+        route_quiets(cur, list, scores, n, limit);
+    else
+    {
+        for (int i = 0; i < n; i += 16)
+            MoveSorter{scores[i / 16], list[i / 16]}.write_sorted(cur + i, std::min(n - i, 16));
+        partial_insertion_sort(cur, cur + n, limit);
+    }
+
+    return cur + n;
+}
+#endif
 
 // Returns the next move satisfying a predicate function.
 // This never returns the TT move, as it was emitted before.
@@ -652,10 +828,16 @@ dispatch:
         if (!skipQuiets)
         {
             // initialize quiet moves
-            cur    = endBadMoves;
-            endCur = generate_and_score<QUIETS>();
-
-            partial_insertion_sort(cur, endCur, -3560 * depth);
+            cur = endBadMoves;
+#ifdef USE_AVX512ICL
+            if (ply >= LOW_PLY_HISTORY_SIZE)
+                endCur = generate_quiets(-3560 * depth);
+            else
+#endif
+            {
+                endCur = generate_and_score<QUIETS>();
+                partial_insertion_sort(cur, endCur, -3560 * depth);
+            }
 
             stage = GOOD_QUIET;
             [[fallthrough]];

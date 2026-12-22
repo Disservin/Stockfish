@@ -239,6 +239,18 @@ inline constexpr auto PseudoAttacks = []() constexpr {
     return attacks;
 }();
 
+#ifdef USE_AVX512ICL
+// Attacks of any piece without a branch: apart from the knight's jumps
+// they are all among those of a queen
+inline Bitboard piece_attacks_bb(Piece pc, Square s, Bitboard occupied) {
+
+    static_assert(int(PAWN) == int(BLACK) && WHITE == 0);
+    const auto [bishop, rook] = both_attacks_bb(s, occupied);
+    return (bishop | rook | -Bitboard(type_of(pc) == KNIGHT))
+         & PseudoAttacks[type_of(pc) - (pc == W_PAWN)][s];
+}
+#endif
+
 // Returns the pseudo attacks of the given piece type
 // assuming an empty board.
 sf_always_inline constexpr Bitboard attacks_bb(PieceType pt, Square s, Color c = COLOR_NB) {

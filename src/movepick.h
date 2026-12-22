@@ -59,6 +59,9 @@ class MovePicker {
     Move select(Pred);
     template<GenType T>
     ExtMove* generate_and_score();
+#ifdef USE_AVX512ICL
+    ExtMove* generate_quiets(int limit);
+#endif
 
     const Position&              pos;
     const ButterflyHistory*      mainHistory;
