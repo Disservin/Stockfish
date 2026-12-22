@@ -557,9 +557,10 @@ void Position::set_castling_right(Color c, Square rfrom) {
 }
 
 
-// Sets pinners and where stm can give check. Squares threatened by ~stm are
+// Sets blockers, pinners and where stm can give check. Called by ensure_check_info()
+// when a position needs them for the first time. Squares threatened by ~stm are
 // computed lazily by compute_threats().
-void Position::set_extra_bitboards() const {
+void Position::compute_check_info() const {
 
     update_slider_blockers(WHITE);
     update_slider_blockers(BLACK);
@@ -573,8 +574,6 @@ void Position::set_extra_bitboards() const {
     st->checkSquares[ROOK]   = rookAttacks;
     st->checkSquares[QUEEN]  = st->checkSquares[BISHOP] | st->checkSquares[ROOK];
     st->checkSquares[KING]   = 0;
-
-    st->threats[ALL_PIECES] = 0;
 }
 
 
@@ -612,7 +611,7 @@ void Position::set_state() const {
     st->nonPawnMaterial[WHITE] = st->nonPawnMaterial[BLACK] = VALUE_ZERO;
     st->checkersBB = attackers_to(square<KING>(sideToMove)) & pieces(~sideToMove);
 
-    set_extra_bitboards();
+    clear_extra_bitboards();
 
     for (Bitboard b = pieces(); b;)
     {
@@ -777,6 +776,8 @@ bool Position::legal(Move m) const {
     Square to   = m.to_sq();
     Piece  pc   = moved_piece(m);
 
+    ensure_check_info();
+
     // Use a slower but simpler function for uncommon cases
     if (m.type_of() != NORMAL)
         return MoveList<ALL>(*this).contains(m);
@@ -909,8 +910,16 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     st->repWindow = std::min(st->repWindow + 1, MAX_HIST - 1);
 
     auto& dpps = dirties.dirtyPawnPairs;
-    auto& dts  = dirties.dirtyThreats;
     auto& dp   = dirties.dirtyPiece;
+
+#ifdef USE_AVX512ICL
+    // Only prepares the list of dirty threats, see ensure_dirty_threats()
+    dirties.boardBefore     = board;
+    dirties.threatsPending  = true;
+    DirtyThreats* const dts = nullptr;
+#else
+    DirtyThreats* const dts = &dirties.dirtyThreats;
+#endif
 
     dpps.before[WHITE] = pieces(WHITE, PAWN);
     dpps.before[BLACK] = pieces(BLACK, PAWN);
@@ -937,7 +946,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
         assert(captured == make_piece(us, ROOK));
 
         Square rfrom, rto;
-        do_castling<true>(us, from, to, rfrom, rto, &dts, &dp);
+        do_castling<true>(us, from, to, rfrom, rto, dts, &dp);
 
         k ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
         st->nonPawnKey[us] ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
@@ -962,7 +971,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
                 assert(piece_on(capsq) == make_piece(them, PAWN));
 
                 // Update board and piece lists in ep case, normal captures are updated later
-                remove_piece(capsq, &dts);
+                remove_piece(capsq, dts);
             }
 
             st->pawnKey ^= Zobrist::psq[captured][capsq];
@@ -1091,21 +1100,47 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     }
 
     // Move the piece. The tricky Chess960 castling is handled earlier
-    if (m.type_of() != CASTLING)
+#ifdef USE_AVX512ICL
+    if (m.type_of() == NORMAL)
+    {
+        const Bitboard fromTo = from | to;
+
+        if (captured)
+        {
+            byTypeBB[ALL_PIECES] ^= to;
+            byTypeBB[type_of(captured)] ^= to;
+            byColorBB[them] ^= to;
+            pieceCount[captured]--;
+            pieceCount[make_piece(them, ALL_PIECES)]--;
+        }
+
+        byTypeBB[ALL_PIECES] ^= fromTo;
+        byTypeBB[type_of(pc)] ^= fromTo;
+        byColorBB[us] ^= fromTo;
+
+        // One wide store, because the board is read back as a whole right away
+        __m512i b = _mm512_loadu_si512(board.data());
+        b         = _mm512_mask_blend_epi8(square_bb(from), b, _mm512_set1_epi8(NO_PIECE));
+        b         = _mm512_mask_blend_epi8(square_bb(to), b, _mm512_set1_epi8(pc));
+        _mm512_storeu_si512(board.data(), b);
+    }
+    else
+#endif
+      if (m.type_of() != CASTLING)
     {
         const Piece toPc = m.type_of() == PROMOTION ? make_piece(us, m.promotion_type()) : pc;
 
         if (captured && m.type_of() != EN_PASSANT)
         {
-            remove_piece(from, &dts);
-            swap_piece(to, toPc, &dts);
+            remove_piece(from, dts);
+            swap_piece(to, toPc, dts);
         }
         else if (pc == toPc)
-            move_piece(from, to, &dts);
+            move_piece(from, to, dts);
         else
         {
-            remove_piece(from, &dts);
-            put_piece(toPc, to, &dts);
+            remove_piece(from, dts);
+            put_piece(toPc, to, dts);
         }
     }
 
@@ -1115,8 +1150,8 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     // Calculate checkers bitboard (if move gives check)
     st->checkersBB = givesCheck ? attackers_to(square<KING>(them)) & pieces(us) : 0;
 
-    // Update king attacks used for fast check detection
-    set_extra_bitboards();
+    // King attacks used for fast check detection are computed when needed
+    clear_extra_bitboards();
 
     st->piecePlacement = pack_pieces(board);
 
@@ -1274,12 +1309,15 @@ void write_slider_dirties(
     _mm256_storeu_si256((__m256i*) write, dirties);
 }
 
-template<bool PutPiece, bool ComputeRay, class NoRaysContaining>
-void Position::update_piece_threats(Piece               pc,
-                                    Square              s,
-                                    DirtyThreats* const dts,
-                                    // Silence spurious warning on GCC 10
-                                    [[maybe_unused]] NoRaysContaining noRaysContaining) const {
+namespace {
+
+__m512i with_piece(__m512i board, Square s, Piece pc) {
+    return _mm512_mask_blend_epi8(square_bb(s), board, _mm512_set1_epi8(pc));
+}
+
+// The piece pc on s appears or disappears, with everything else as on the board
+template<bool PutPiece>
+void dirty_threats_on_put(__m512i board, Piece pc, Square s, DirtyThreats* const dts) {
     using namespace Geometry;
 
     const auto squares = rayspace_permutation_for(s);
@@ -1296,35 +1334,18 @@ void Position::update_piece_threats(Piece               pc,
         write_multiple_dirties<PutPiece, true>(squares, pieces, incoming, pc, s, dts);
     }
 
-    if constexpr (ComputeRay)
-    {
-        const u64 closest2 = [&] {
-            if constexpr (std::is_same_v<NoRaysContaining, std::nullptr_t>)
-                return closest;
-            else
-                return closest & exclusion_mask(squares, noRaysContaining);
-        }();
+    const u64 victims     = ray_flip(closest & non_king(pbit) & 0xFEFEFEFEFEFEFEFE);
+    const u64 sliders     = find_sliders(pbit, closest);
+    const u64 discoveries = ray_fill(victims) & ray_fill(sliders);
 
-        const u64 victims     = ray_flip(closest2 & non_king(pbit) & 0xFEFEFEFEFEFEFEFE);
-        const u64 sliders     = find_sliders(pbit, closest2);
-        const u64 discoveries = ray_fill(victims) & ray_fill(sliders);
-
-        write_slider_dirties<PutPiece>(squares, pieces, sliders & discoveries,
-                                       victims & discoveries, dts);
-    }
+    write_slider_dirties<PutPiece>(squares, pieces, sliders & discoveries, victims & discoveries,
+                                   dts);
 }
 
-void update_piece_threats_on_move(
-  std::array<Piece, SQUARE_NB>& board, Piece pc, Square from, Square to, DirtyThreats* const dts) {
+// The piece pc goes from one square to an empty one
+void dirty_threats_on_move(
+  __m512i src_board, __m512i dst_board, Piece pc, Square from, Square to, DirtyThreats* const dts) {
     using namespace Geometry;
-
-    __m512i    mb        = _mm512_loadu_si512(board.data());
-    const auto src_board = mb;
-
-    mb = _mm512_mask_blend_epi8(square_bb(from), mb, _mm512_set1_epi8(NO_PIECE));
-    mb = _mm512_mask_blend_epi8(square_bb(to), mb, _mm512_set1_epi8(pc));
-    _mm512_storeu_si512(board.data(), mb);
-    const auto dst_board = mb;
 
     const auto src_squares     = rayspace_permutation_for(from);
     const auto dst_squares     = rayspace_permutation_for(to);
@@ -1362,18 +1383,13 @@ void update_piece_threats_on_move(
                                dst_victims & dst_discoveries, dts);
 }
 
-void update_piece_threats_on_mutate(
-  std::array<Piece, SQUARE_NB>& board, Piece oldPc, Piece pc, Square s, DirtyThreats* const dts) {
+// The piece on s turns into another one
+void dirty_threats_on_mutate(
+  __m512i board, Piece oldPc, Piece pc, Square s, DirtyThreats* const dts) {
     using namespace Geometry;
 
-    __m512i    mb        = _mm512_loadu_si512(board.data());
-    const auto src_board = mb;
-
-    mb = _mm512_mask_blend_epi8(square_bb(s), mb, _mm512_set1_epi8(pc));
-    _mm512_storeu_si512(board.data(), mb);
-
     const auto squares = rayspace_permutation_for(s);
-    const auto pieces  = permute_board(squares, src_board);
+    const auto pieces  = permute_board(squares, board);
     const auto pbit    = convert_pieces_to_pbit(squares, pieces);
     const u64  closest = find_closest(pbit);
 
@@ -1386,6 +1402,68 @@ void update_piece_threats_on_mutate(
     write_multiple_dirties<false, true>(squares, pieces, old_incoming, oldPc, s, dts);
     write_multiple_dirties<true, false>(squares, pieces, new_outgoing, pc, s, dts);
     write_multiple_dirties<true, true>(squares, pieces, new_incoming, pc, s, dts);
+}
+
+}  // namespace
+
+// Makes the list of threats that a move changed, from the board before the move and the
+// dirty pieces, in the steps in which the move changes the board.
+void compute_dirty_threats(Dirties& dirties) {
+    const DirtyPiece&   dp    = dirties.dirtyPiece;
+    DirtyThreats* const dts   = &dirties.dirtyThreats;
+    __m512i             board = _mm512_loadu_si512(dirties.boardBefore.data());
+
+    assert(dirties.threatsPending);
+    dirties.threatsPending = false;
+    new (dts) DirtyThreats;
+
+    if (dp.add_sq == SQ_NONE && dp.remove_sq == dp.to)  // Capture
+    {
+        dirty_threats_on_put<false>(board, dp.pc, dp.from, dts);
+        board = with_piece(board, dp.from, NO_PIECE);
+        dirty_threats_on_mutate(board, dp.remove_pc, dp.pc, dp.to, dts);
+    }
+    else if (dp.add_sq == SQ_NONE)
+    {
+        if (dp.remove_sq != SQ_NONE)  // En passant
+        {
+            dirty_threats_on_put<false>(board, dp.remove_pc, dp.remove_sq, dts);
+            board = with_piece(board, dp.remove_sq, NO_PIECE);
+        }
+
+        const __m512i after = with_piece(with_piece(board, dp.from, NO_PIECE), dp.to, dp.pc);
+        dirty_threats_on_move(board, after, dp.pc, dp.from, dp.to, dts);
+    }
+    else if (type_of(dp.pc) == KING)  // Castling
+    {
+        dirty_threats_on_put<false>(board, dp.pc, dp.from, dts);
+        board = with_piece(board, dp.from, NO_PIECE);
+        dirty_threats_on_put<false>(board, dp.remove_pc, dp.remove_sq, dts);
+        board = with_piece(board, dp.remove_sq, NO_PIECE);
+        board = with_piece(board, dp.to, dp.pc);
+        dirty_threats_on_put<true>(board, dp.pc, dp.to, dts);
+        board = with_piece(board, dp.add_sq, dp.add_pc);
+        dirty_threats_on_put<true>(board, dp.add_pc, dp.add_sq, dts);
+    }
+    else  // Promotion
+    {
+        dirty_threats_on_put<false>(board, dp.pc, dp.from, dts);
+        board = with_piece(board, dp.from, NO_PIECE);
+
+        if (dp.remove_sq != SQ_NONE)
+            dirty_threats_on_mutate(board, dp.remove_pc, dp.add_pc, dp.add_sq, dts);
+        else
+        {
+            board = with_piece(board, dp.add_sq, dp.add_pc);
+            dirty_threats_on_put<true>(board, dp.add_pc, dp.add_sq, dts);
+        }
+    }
+}
+
+// Never called, all lists are made by compute_dirty_threats()
+template<bool PutPiece, bool ComputeRay, class NoRaysContaining>
+void Position::update_piece_threats(Piece, Square, DirtyThreats* const, NoRaysContaining) const {
+    sf_unreachable();
 }
 
 #else
@@ -1575,7 +1653,7 @@ void Position::do_null_move() {
 
     sideToMove = ~sideToMove;
 
-    set_extra_bitboards();
+    clear_extra_bitboards();
 
     st->repetition = 0;
 

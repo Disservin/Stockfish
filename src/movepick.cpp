@@ -403,6 +403,58 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
         }
 }
 
+// Row sums 2 * pawnHistory + continuation histories, one row of 64 squares per piece type
+class QuietRows {
+    using Row     = MultiArray<StatsEntry<i16, 30000, true>, SQUARE_NB>;
+    using PawnRow = MultiArray<StatsEntry<i16, 8192, true>, SQUARE_NB>;
+
+   public:
+    int at(PieceType pt, Square s) const { return rows[pt][s]; }
+
+    void sum(PieceType      pt,
+             const PawnRow& ph,
+             const Row&     c0,
+             const Row&     c1,
+             const Row&     c2,
+             const Row&     c3,
+             const Row&     c5) {
+#ifdef USE_AVX512
+        static_assert(sizeof(Row) == 2 * SQUARE_NB && sizeof(PawnRow) == 2 * SQUARE_NB);
+
+        const auto load = [](const auto& row, int i) {
+            return _mm512_loadu_si512(reinterpret_cast<const char*>(&row) + 64 * i);
+        };
+
+        const __m512i twoOne = _mm512_set1_epi32(0x00010002);
+        const __m512i oneOne = _mm512_set1_epi16(1);
+        const __m512i first  = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+        const __m512i second = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+
+        for (int i = 0; i < 2; ++i)
+        {
+            const __m512i vp = load(ph, i), v0 = load(c0, i), v1 = load(c1, i);
+            const __m512i v2 = load(c2, i), v3 = load(c3, i), v5 = load(c5, i);
+
+            __m512i lo = _mm512_madd_epi16(_mm512_unpacklo_epi16(vp, v0), twoOne);
+            __m512i hi = _mm512_madd_epi16(_mm512_unpackhi_epi16(vp, v0), twoOne);
+            lo = _mm512_add_epi32(lo, _mm512_madd_epi16(_mm512_unpacklo_epi16(v1, v2), oneOne));
+            hi = _mm512_add_epi32(hi, _mm512_madd_epi16(_mm512_unpackhi_epi16(v1, v2), oneOne));
+            lo = _mm512_add_epi32(lo, _mm512_madd_epi16(_mm512_unpacklo_epi16(v3, v5), oneOne));
+            hi = _mm512_add_epi32(hi, _mm512_madd_epi16(_mm512_unpackhi_epi16(v3, v5), oneOne));
+
+            _mm512_store_si512(&rows[pt][32 * i], _mm512_permutex2var_epi64(lo, first, hi));
+            _mm512_store_si512(&rows[pt][32 * i + 16], _mm512_permutex2var_epi64(lo, second, hi));
+        }
+#else
+        for (int s = 0; s < SQUARE_NB; ++s)
+            rows[pt][s] = 2 * ph[s] + c0[s] + c1[s] + c2[s] + c3[s] + c5[s];
+#endif
+    }
+
+   private:
+    alignas(64) int rows[KING + 1][SQUARE_NB];
+};
+
 }  // namespace
 
 
@@ -470,18 +522,31 @@ ExtMove* MovePicker::generate_and_score() {
         threatByLesser[KING]  = 0;
     }
 
+    // The six [piece][to] tables of the quiet score are summed up row by row, for every
+    // type of piece there is. That touches each cache line once and lets the CPU load all
+    // of them at the same time, where move by move it waits for one after the other.
+    [[maybe_unused]] QuietRows quietRows;
+    if constexpr (Type == QUIETS)
+    {
+        const auto& pawnHist = sharedHistory->pawn_entry(pos);
+
+        for (PieceType pt = PAWN; pt <= KING; ++pt)
+            if (pos.pieces(us, pt))
+            {
+                const Piece pc = make_piece(us, pt);
+                quietRows.sum(pt, pawnHist[pc], (*continuationHistory[0])[pc],
+                              (*continuationHistory[1])[pc], (*continuationHistory[2])[pc],
+                              (*continuationHistory[3])[pc], (*continuationHistory[5])[pc]);
+            }
+    }
+
     const MoveList<Type> ml(pos);  // move generation
 
     [[maybe_unused]] const Bitboard threats =
       Type == CAPTURES && ml.size() ? pos.threats_by(ALL_PIECES) : 0;
 
     const auto* mainHist = Type != CAPTURES ? &(*mainHistory)[us] : nullptr;
-    const auto* pawnHist = Type == QUIETS ? &sharedHistory->pawn_entry(pos) : nullptr;
-    const auto* ch0      = Type != CAPTURES ? continuationHistory[0] : nullptr;
-    const auto* ch1      = Type == QUIETS ? continuationHistory[1] : nullptr;
-    const auto* ch2      = Type == QUIETS ? continuationHistory[2] : nullptr;
-    const auto* ch3      = Type == QUIETS ? continuationHistory[3] : nullptr;
-    const auto* ch5      = Type == QUIETS ? continuationHistory[5] : nullptr;
+    const auto* ch0      = Type == EVASIONS ? continuationHistory[0] : nullptr;
     const auto* lph =
       Type == QUIETS && ply < LOW_PLY_HISTORY_SIZE ? &(*lowPlyHistory)[ply] : nullptr;
 
@@ -506,13 +571,7 @@ ExtMove* MovePicker::generate_and_score() {
             // Use a local accumulator to eliminate redundant stores to m.value
 
             // histories
-            int value = 2 * (*mainHist)[m.raw()];
-            value += 2 * (*pawnHist)[pc][to];
-            value += (*ch0)[pc][to];
-            value += (*ch1)[pc][to];
-            value += (*ch2)[pc][to];
-            value += (*ch3)[pc][to];
-            value += (*ch5)[pc][to];
+            int value = 2 * (*mainHist)[m.raw()] + quietRows.at(pt, to);
 
             // penalty for moving to a square threatened by a lesser piece
             // or bonus for escaping an attack by a lesser piece.

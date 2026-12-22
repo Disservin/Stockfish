@@ -375,6 +375,9 @@ class Worker {
     TranspositionTable&                                      tt;
     const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
 
+    // The replica of this thread's NUMA node, so that evaluate() needs no lookup
+    const Eval::NNUE::Network* localNetwork;
+
     // Used by NNUE
     Eval::NNUE::AccumulatorStack  accumulatorStack;
     Eval::NNUE::AccumulatorCaches refreshTable;

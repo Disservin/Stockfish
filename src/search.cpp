@@ -322,13 +322,14 @@ Search::Worker::Worker(SharedState&                   sharedState,
     threads(sharedState.threads),
     tt(sharedState.tt),
     network(sharedState.network),
-    refreshTable(network[token]) {
+    localNetwork(&network[token]),
+    refreshTable(*localNetwork) {
     clear();
 }
 
 void Search::Worker::ensure_network_replicated() {
     // Access once to force lazy initialization, avoiding initialization during search
-    (void) network[numaAccessToken];
+    localNetwork = &network[numaAccessToken];
 }
 
 void Search::Worker::start_searching() {
@@ -1994,7 +1995,7 @@ TimePoint Search::Worker::elapsed() const {
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
 Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+    return Eval::evaluate(*localNetwork, pos, accumulatorStack, refreshTable);
 }
 
 namespace {
