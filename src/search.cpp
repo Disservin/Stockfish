@@ -1395,7 +1395,7 @@ moves_loop:  // When in check, search starts here
         {
             Value singularBeta =
               ttData.value - (947 * depth + 970 * (ss->ttPv && !PvNode) * depth) / 1024;
-            Depth singularDepth = newDepth / 2;
+            Depth singularDepth = (newDepth - 1) / 2;
 
             ss->excludedMove = move;
             u64 nodesBefore  = nodes;
