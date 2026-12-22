@@ -64,6 +64,12 @@ namespace Stockfish::Eval::NNUE::SIMD {
     #define USE_PAIRED_WIDENING_ADD
 #endif
 
+// Without dot product instructions the sparse layer sums up four blocks in 16 bits before it
+// widens them. See AffineTransformSparseInput::propagate_by_fours().
+#if defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
+    #define USE_SUMS_OF_FOUR
+#endif
+
 // If vector instructions are enabled, we update and refresh the
 // accumulator tile by tile such that each tile fits in the CPU's
 // vector registers.

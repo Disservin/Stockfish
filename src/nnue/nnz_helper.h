@@ -19,8 +19,11 @@
 #ifndef NNZ_HELPER_H_INCLUDED
 #define NNZ_HELPER_H_INCLUDED
 
+#include <array>
 #include <utility>
 
+#include "../bitboard.h"
+#include "../memory.h"
 #include "nnue_common.h"
 #include "simd.h"
 
@@ -110,6 +113,47 @@ struct NNZInfo {
 #else
     // Each 8-bit chunk
     alignas(8) u8 bitset[(Dimensions + 31) / 32];
+
+    #if defined(USE_SUMS_OF_FOUR)
+    static_assert(Dimensions == 1024);
+
+    // The positions of the bits of a byte
+    alignas(64) static constexpr auto BitPositions = []() {
+        std::array<u64, 256> positions{};
+        for (usize bits = 0; bits < 256; ++bits)
+            for (usize bit = 0, n = 0; bit < 8; ++bit)
+                if (bits >> bit & 1)
+                    positions[bits] |= u64(bit) << (8 * n++);
+        return positions;
+    }();
+
+    // Writes the indices of the nonzero blocks, one byte each, and fills up the last group of four
+    // with a block of zeros. Up to eight bytes behind the end of the list are overwritten.
+    // Returns the end of the list.
+    sf_always_inline u8* write_indices(u8* list) const {
+        u64 base = 0;
+        ROLLED_FOR (usize i = 0; i < sizeof(bitset); ++i)
+        {
+            const u64 bits = bitset[i];
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(list),
+                             _mm_cvtsi64_si128(i64(BitPositions[bits] + base)));
+            list += popcount(bits);
+            base += 0x0808080808080808ULL;
+        }
+
+        // If there is no block of zeros, the last group is full
+        u64 empty = 0;
+        for (usize i = 0; i < sizeof(bitset); i += 8)
+            if (const u64 zeros = ~load_as<u64>(bitset + i))
+            {
+                empty = 8 * i + u64(lsb(zeros));
+                break;
+            }
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(list),
+                         _mm_cvtsi64_si128(i64(empty * 0x0101010101010101ULL)));
+        return list;
+    }
+    #endif
 
     struct NNZCursor {
         u8* out;
