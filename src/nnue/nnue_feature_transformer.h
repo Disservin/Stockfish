@@ -137,16 +137,16 @@ class FeatureTransformer {
         permute<16, PackusEpi16Order>(biases);
 
         // With USE_PAIRED_WIDENING_ADD the unpack step is the inverse of the packus
-        // step, so we don't need to permute the weights at all. But maddubs wants
-        // unsigned weights: store them with an offset of 128.
+        // step, so we don't need to permute the weights at all. But maddubs wants unsigned
+        // weights: store them with an offset of 128.
 #if !defined(USE_PAIRED_WIDENING_ADD)
         permute<8, PackusEpi16Order>(weights);
         permute<8, PackusEpi16Order>(threatAndPpWeights);
 #else
         for (auto& weight : weights)
-            weight ^= -128;
+            weight = WeightType(weight ^ -128);
         for (auto& weight : threatAndPpWeights)
-            weight ^= -128;
+            weight = ThreatWeightType(weight ^ -128);
 #endif
     }
 
@@ -193,25 +193,15 @@ class FeatureTransformer {
         accumulatorStack.evaluate(pos, *this, cache);
         const auto& accumulatorState = accumulatorStack.latest();
 
-        const Color perspectives[2] = {pos.side_to_move(), ~pos.side_to_move()};
-        const auto& accumulation    = accumulatorState.accumulation;
-
-        for (IndexType p = 0; p < 2; ++p)
-            transform_perspective(accumulation[perspectives[p]], output, p, nnzInfo);
-    }
-
-   private:
-    static void transform_perspective(const std::array<i16, HalfDimensions>&      accumulation,
-                                      OutputType*                                 output,
-                                      IndexType                                   perspective,
-                                      [[maybe_unused]] NNZInfo<OutputDimensions>& nnzInfo) {
-
-        using namespace SIMD;
-        const IndexType offset = (HalfDimensions / 2) * perspective;
+        const Color us           = pos.side_to_move();
+        const auto& accumulation = accumulatorState.accumulation;
 
 #if defined(VECTOR)
 
-        [[maybe_unused]] auto cursor = nnzInfo.make_cursor(perspective);
+        using namespace SIMD;
+
+        // The outputs of the side to move come first
+        [[maybe_unused]] auto cursor = nnzInfo.make_cursor(false);
 
         constexpr IndexType OutputChunkSize = MaxChunkSize;
         static_assert((HalfDimensions / 2) % OutputChunkSize == 0);
@@ -221,9 +211,7 @@ class FeatureTransformer {
         [[maybe_unused]] const vec_t   FtMax = vec_set_16(FtMaxVal);
         [[maybe_unused]] constexpr int shift = 7;
 
-        const vec_t* in0 = reinterpret_cast<const vec_t*>(&accumulation[0]);
-        const vec_t* in1 = reinterpret_cast<const vec_t*>(&accumulation[HalfDimensions / 2]);
-        vec_t*       out = reinterpret_cast<vec_t*>(output + offset);
+        vec_t* out = reinterpret_cast<vec_t*>(output);
 
         // Per the NNUE architecture, here we want to multiply pairs of
         // clipped elements and divide the product by 512. To do this,
@@ -257,12 +245,18 @@ class FeatureTransformer {
         // value left by 7, and perform mulhi, which shifts the product
         // right by 16 bits, then we will net a right shift of 9 bits.
 
-        for (IndexType j = 0; j < NumOutputChunks; j += 2)
+        // One rolled loop for both sides: the straight code of eight copies costs more time in
+        // misses of the instruction cache than the few jumps do.
+        ROLLED_FOR (IndexType j = 0; j < 2 * NumOutputChunks; j += 2)
         {
+            const auto&  acc = accumulation[us ^ (j / NumOutputChunks)];
+            const vec_t* in0 = reinterpret_cast<const vec_t*>(&acc[0]);
+            const vec_t* in1 = reinterpret_cast<const vec_t*>(&acc[HalfDimensions / 2]);
+
             vec_t packed[2];
             UNROLLED_FOR (IndexType k = 0; k < 2; ++k)
             {
-                const IndexType i = (j + k) * 2;
+                const IndexType i = (j % NumOutputChunks + k) * 2;
 
                 vec_t acc0a = in0[i + 0];
                 vec_t acc0b = in0[i + 1];
@@ -298,10 +292,10 @@ class FeatureTransformer {
                                                   23, 25, 27, 29, 31);
                 vec_t result = wasm_u8x16_shr(merged, 1);
     #else
-                vec_t sum0a = vec_slli_16(vec_max_16(vec_min_16(acc0a, FtMax), Zero), shift);
-                vec_t sum0b = vec_slli_16(vec_max_16(vec_min_16(acc0b, FtMax), Zero), shift);
-                vec_t sum1a = vec_min_16(acc1a, FtMax);
-                vec_t sum1b = vec_min_16(acc1b, FtMax);
+                vec_t sum0a = vec_slli_16(vec_max_16(vec_min_16(FtMax, acc0a), Zero), shift);
+                vec_t sum0b = vec_slli_16(vec_max_16(vec_min_16(FtMax, acc0b), Zero), shift);
+                vec_t sum1a = vec_min_16(FtMax, acc1a);
+                vec_t sum1b = vec_min_16(FtMax, acc1b);
 
                 vec_t pa = vec_mulhi_16(sum0a, sum1a);
                 vec_t pb = vec_mulhi_16(sum0b, sum1b);
@@ -315,7 +309,24 @@ class FeatureTransformer {
             cursor.record2(packed[0], packed[1]);
         }
 
-#elif defined(USE_RVV)
+#else
+
+        for (IndexType p = 0; p < 2; ++p)
+            transform_perspective(accumulation[p ? ~us : us], output, p, nnzInfo);
+
+#endif
+    }
+
+#if !defined(VECTOR)
+   private:
+    static void transform_perspective(const std::array<i16, HalfDimensions>&      accumulation,
+                                      OutputType*                                 output,
+                                      IndexType                                   perspective,
+                                      [[maybe_unused]] NNZInfo<OutputDimensions>& nnzInfo) {
+
+        const IndexType offset = (HalfDimensions / 2) * perspective;
+
+    #if defined(USE_RVV)
 
         usize       j  = 0;
         usize       VL = __riscv_vsetvlmax_e8m1();
@@ -355,7 +366,7 @@ class FeatureTransformer {
             nnzInfo.count += cnt;
         }
 
-#else
+    #else
 
         for (IndexType j = 0; j < HalfDimensions / 2; ++j)
         {
@@ -368,8 +379,9 @@ class FeatureTransformer {
             output[offset + j] = static_cast<OutputType>(unsigned(sum0 * sum1) / 512);
         }
 
-#endif
+    #endif
     }
+#endif
 
    public:
     alignas(CacheLineSize) BiasesArray biases;

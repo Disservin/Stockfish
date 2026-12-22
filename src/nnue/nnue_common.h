@@ -140,51 +140,14 @@ inline void read_little_endian(std::istream& stream, IntType* out, usize count) 
 // The rows of weights that an update of an accumulator subtracts and adds. Both lists begin in the
 // middle and grow outwards, so that in the end they lie side by side, whatever their sizes are.
 struct RowLists {
-    // Of each kind: 32 pieces, and 256 threats and pawn pairs. With the material that
-    // Position::set() allows, a refresh has at most 232 of the latter:
-    // 80 + 8 * (16 - P) + 2 * P + P * (P - 1) / 2, for P <= 16 pawns.
-    // An update has at most 96 threats and 120 pairs.
-    static constexpr int   MaxRows = 32 + 256;
+    static constexpr int   MaxRows = 32 + 256;  // of each kind
     static constexpr usize RowSize = 1024;
 
     const i8** removed = rows + MaxRows;  // the row listed last
     const i8** added   = rows + MaxRows;  // behind the row listed last
-    const i8*  rows[2 * MaxRows + 1];
+    const i8*  rows[2 * MaxRows + 8];
 
-    // Points into itself, so there are no copies
-    RowLists()                = default;
-    RowLists(const RowLists&) = delete;
-
-    // Lists a row to add or to subtract, if it is a valid one. There are no branches, as they
-    // would be hard to predict: the row is written to both ends, and one of them moves on or none.
-    void push(const i8* row, bool add, bool valid = true) {
-        removed[-1] = row;
-        *added      = row;
-        removed -= valid & !add;
-        added += valid & add;
-    }
-
-    // The index can be out of range, so don't form a pointer into the array
-    static const i8* row(const i8* weights, usize index) {
-        return reinterpret_cast<const i8*>(reinterpret_cast<std::uintptr_t>(weights)
-                                           + index * RowSize);
-    }
-
-    // The same, and starts loading the row. The rows are spread over tables that don't fit in the
-    // caches, so the hardware prefetcher can't predict where a row starts, but it follows once
-    // the first lines are requested. An update walks all of its rows side by side, so these lines
-    // are what it waits for. With AVX2 two of them are faster than four.
-    static const i8* fetched_row(const i8* weights, usize index) {
-#if defined(USE_AVX2)
-        constexpr usize FetchedLines = 2;
-#else
-        constexpr usize FetchedLines = 4;
-#endif
-        const i8* r = row(weights, index);
-        for (usize line = 0; line < FetchedLines; ++line)
-            prefetch(r + line * CacheLineSize);
-        return r;
-    }
+    static const i8* row(const i8* weights, usize index) { return weights + index * RowSize; }
 };
 
 }  // namespace Stockfish::Eval::NNUE
