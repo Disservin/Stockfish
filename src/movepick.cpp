@@ -384,6 +384,7 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
         }
 }
 
+#ifdef USE_AVX2
 // Row sums 2 * pawnHistory + continuation histories, one row of 64 squares per piece type
 class QuietRows {
     using Row     = MultiArray<StatsEntry<i16, 30000, true>, SQUARE_NB>;
@@ -399,9 +400,9 @@ class QuietRows {
              const Row&     c2,
              const Row&     c3,
              const Row&     c5) {
-#ifdef USE_AVX512
         static_assert(sizeof(Row) == 2 * SQUARE_NB && sizeof(PawnRow) == 2 * SQUARE_NB);
 
+    #ifdef USE_AVX512
         const auto load = [](const auto& row, int i) {
             return _mm512_loadu_si512(reinterpret_cast<const char*>(&row) + 64 * i);
         };
@@ -426,15 +427,37 @@ class QuietRows {
             _mm512_store_si512(&rows[pt][32 * i], _mm512_permutex2var_epi64(lo, first, hi));
             _mm512_store_si512(&rows[pt][32 * i + 16], _mm512_permutex2var_epi64(lo, second, hi));
         }
-#else
-        for (int s = 0; s < SQUARE_NB; ++s)
-            rows[pt][s] = 2 * ph[s] + c0[s] + c1[s] + c2[s] + c3[s] + c5[s];
-#endif
+    #else
+        const auto load = [](const auto& row, int i) {
+            return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&row) + i);
+        };
+
+        const __m256i twoOne = _mm256_set1_epi32(0x00010002);
+        const __m256i oneOne = _mm256_set1_epi16(1);
+
+        for (int i = 0; i < 4; ++i)
+        {
+            const __m256i vp = load(ph, i), v0 = load(c0, i), v1 = load(c1, i);
+            const __m256i v2 = load(c2, i), v3 = load(c3, i), v5 = load(c5, i);
+
+            __m256i lo = _mm256_madd_epi16(_mm256_unpacklo_epi16(vp, v0), twoOne);
+            __m256i hi = _mm256_madd_epi16(_mm256_unpackhi_epi16(vp, v0), twoOne);
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(v1, v2), oneOne));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(v1, v2), oneOne));
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(v3, v5), oneOne));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(v3, v5), oneOne));
+
+            __m256i* const out = reinterpret_cast<__m256i*>(&rows[pt][16 * i]);
+            _mm256_store_si256(out, _mm256_permute2x128_si256(lo, hi, 0x20));
+            _mm256_store_si256(out + 1, _mm256_permute2x128_si256(lo, hi, 0x31));
+        }
+    #endif
     }
 
    private:
     alignas(64) int rows[KING + 1][SQUARE_NB];
 };
+#endif
 
 #ifdef USE_AVX512ICL
 // The same sums for the vector code, in the order in which the unpack instructions leave them
@@ -593,23 +616,27 @@ ExtMove* MovePicker::generate_and_score() {
         threatByLesser[KING]  = 0;
     }
 
+    [[maybe_unused]] const auto* pawnHist =
+      Type == QUIETS ? &sharedHistory->pawn_entry(pos) : nullptr;
+
+#ifdef USE_AVX2
     // The six [piece][to] tables of the quiet score are summed up row by row, for every
     // type of piece there is. That touches each cache line once and lets the CPU load all
-    // of them at the same time, where move by move it waits for one after the other.
+    // of them at the same time, where move by move it waits for one after the other. Without
+    // wide registers a sum over all 64 squares costs more than it saves.
     [[maybe_unused]] QuietRows quietRows;
     if constexpr (Type == QUIETS)
     {
-        const auto& pawnHist = sharedHistory->pawn_entry(pos);
-
         for (PieceType pt = PAWN; pt <= KING; ++pt)
             if (pos.pieces(us, pt))
             {
                 const Piece pc = make_piece(us, pt);
-                quietRows.sum(pt, pawnHist[pc], (*continuationHistory[0])[pc],
+                quietRows.sum(pt, (*pawnHist)[pc], (*continuationHistory[0])[pc],
                               (*continuationHistory[1])[pc], (*continuationHistory[2])[pc],
                               (*continuationHistory[3])[pc], (*continuationHistory[5])[pc]);
             }
     }
+#endif
 
     const MoveList<Type> ml(pos);  // move generation
 
@@ -617,7 +644,13 @@ ExtMove* MovePicker::generate_and_score() {
       Type == CAPTURES && ml.size() ? pos.threats_by(ALL_PIECES) : 0;
 
     const auto* mainHist = Type != CAPTURES ? &(*mainHistory)[us] : nullptr;
-    const auto* ch0      = Type == EVASIONS ? continuationHistory[0] : nullptr;
+    const auto* ch0      = Type != CAPTURES ? continuationHistory[0] : nullptr;
+#ifndef USE_AVX2
+    const auto* ch1 = Type == QUIETS ? continuationHistory[1] : nullptr;
+    const auto* ch2 = Type == QUIETS ? continuationHistory[2] : nullptr;
+    const auto* ch3 = Type == QUIETS ? continuationHistory[3] : nullptr;
+    const auto* ch5 = Type == QUIETS ? continuationHistory[5] : nullptr;
+#endif
     const auto* lph =
       Type == QUIETS && ply < LOW_PLY_HISTORY_SIZE ? &(*lowPlyHistory)[ply] : nullptr;
 
@@ -642,7 +675,17 @@ ExtMove* MovePicker::generate_and_score() {
             // Use a local accumulator to eliminate redundant stores to m.value
 
             // histories
-            int value = 2 * (*mainHist)[m.raw()] + quietRows.at(pt, to);
+            int value = 2 * (*mainHist)[m.raw()];
+#ifdef USE_AVX2
+            value += quietRows.at(pt, to);
+#else
+            value += 2 * (*pawnHist)[pc][to];
+            value += (*ch0)[pc][to];
+            value += (*ch1)[pc][to];
+            value += (*ch2)[pc][to];
+            value += (*ch3)[pc][to];
+            value += (*ch5)[pc][to];
+#endif
 
             // penalty for moving to a square threatened by a lesser piece
             // or bonus for escaping an attack by a lesser piece.
