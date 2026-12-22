@@ -369,17 +369,27 @@ sf_always_inline Tile apply_feature_single([[maybe_unused]] IndexType j, Tile ac
     static_assert(sign == +1 || sign == -1);
     [[maybe_unused]] auto* column = reinterpret_cast<const vec_i8_t*>(data);
         #ifdef USE_NEON
+            #ifdef __GNUC__
+    // One address for the whole tile instead of an index for each vector, so that the
+    // weights can be loaded two vectors at a time
+    asm("" : "+r"(column));
+            #endif
     UNROLLED_FOR (IndexType k = 0; k < Tiling::NumRegs; k += 2)
     {
+        vec_i8_t weights = column[k / 2];
+            #ifdef __GNUC__
+        // Both halves are used, and GCC would load the lower one a second time
+        asm("" : "+w"(weights));
+            #endif
         if constexpr (sign == +1)
         {
-            acc[k]     = vaddw_s8(acc[k], vget_low_s8(column[k / 2]));
-            acc[k + 1] = vaddw_high_s8(acc[k + 1], column[k / 2]);
+            acc[k]     = vaddw_s8(acc[k], vget_low_s8(weights));
+            acc[k + 1] = vaddw_high_s8(acc[k + 1], weights);
         }
         else
         {
-            acc[k]     = vsubw_s8(acc[k], vget_low_s8(column[k / 2]));
-            acc[k + 1] = vsubw_high_s8(acc[k + 1], column[k / 2]);
+            acc[k]     = vsubw_s8(acc[k], vget_low_s8(weights));
+            acc[k + 1] = vsubw_high_s8(acc[k + 1], weights);
         }
     }
         #elif defined(USE_LSX) && !defined(USE_LASX)

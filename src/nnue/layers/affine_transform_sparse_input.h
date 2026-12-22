@@ -331,12 +331,16 @@ class AffineTransformSparseInput {
                 const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
                 const invec_t in1  = vec_load_32(base_addr + i1 * sizeof(i32));
                 const invec_t in2  = vec_load_32(base_addr + i2 * sizeof(i32));
-                const auto    col0 = reinterpret_cast<const invec_t*>(
+                auto          col0 = reinterpret_cast<const invec_t*>(
                   &weights_base[i0 * OutputDimensions * ChunkSize]);
-                const auto col1 = reinterpret_cast<const invec_t*>(
+                auto col1 = reinterpret_cast<const invec_t*>(
                   &weights_base[i1 * OutputDimensions * ChunkSize]);
-                const auto col2 = reinterpret_cast<const invec_t*>(
+                auto col2 = reinterpret_cast<const invec_t*>(
                   &weights_base[i2 * OutputDimensions * ChunkSize]);
+            #if defined(__GNUC__)
+                // One address for each column, not one for each of its vectors
+                asm("" : "+r"(col0), "+r"(col1), "+r"(col2));
+            #endif
                 UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
                 {
                     vec_add_dpbusd_32(acc[l], in0, col0[l]);

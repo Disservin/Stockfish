@@ -213,38 +213,72 @@ class FeatureTransformer {
 
         vec_t* out = reinterpret_cast<vec_t*>(output);
 
-        // Per the NNUE architecture, here we want to multiply pairs of
-        // clipped elements and divide the product by 512. To do this,
-        // we can naively perform min/max operation to clip each of the
-        // four int16 vectors, mullo pairs together, then pack them into
-        // one int8 vector. However, there exists a faster way.
+            // Per the NNUE architecture, here we want to multiply pairs of
+            // clipped elements and divide the product by 512. To do this,
+            // we can naively perform min/max operation to clip each of the
+            // four int16 vectors, mullo pairs together, then pack them into
+            // one int8 vector. However, there exists a faster way.
 
-        // The idea here is to use the implicit clipping from packus to
-        // save us two vec_max_16 instructions. This clipping works due
-        // to the fact that any int16 integer below zero will be zeroed
-        // on packus.
+            // The idea here is to use the implicit clipping from packus to
+            // save us two vec_max_16 instructions. This clipping works due
+            // to the fact that any int16 integer below zero will be zeroed
+            // on packus.
 
-        // Consider the case where the second element is negative.
-        // If we do standard clipping, that element will be zero, which
-        // means our pairwise product is zero. If we perform packus and
-        // remove the lower-side clip for the second element, then our
-        // product before packus will be negative, and is zeroed on pack.
-        // The two operations produce equivalent results, but the second
-        // one (using packus) saves one max operation per pair.
+            // Consider the case where the second element is negative.
+            // If we do standard clipping, that element will be zero, which
+            // means our pairwise product is zero. If we perform packus and
+            // remove the lower-side clip for the second element, then our
+            // product before packus will be negative, and is zeroed on pack.
+            // The two operations produce equivalent results, but the second
+            // one (using packus) saves one max operation per pair.
 
-        // But here we run into a problem: mullo does not preserve the
-        // sign of the multiplication. We can get around this by doing
-        // mulhi, which keeps the sign. But that requires an additional
-        // tweak.
+            // But here we run into a problem: mullo does not preserve the
+            // sign of the multiplication. We can get around this by doing
+            // mulhi, which keeps the sign. But that requires an additional
+            // tweak.
 
-        // mulhi cuts off the last 16 bits of the resulting product,
-        // which is the same as performing a rightward shift of 16 bits.
-        // We can use this to our advantage. Recall that we want to
-        // divide the final product by 512, which is equivalent to a
-        // 9-bit right shift. Intuitively, if we shift the clipped
-        // value left by 7, and perform mulhi, which shifts the product
-        // right by 16 bits, then we will net a right shift of 9 bits.
+            // mulhi cuts off the last 16 bits of the resulting product,
+            // which is the same as performing a rightward shift of 16 bits.
+            // We can use this to our advantage. Recall that we want to
+            // divide the final product by 512, which is equivalent to a
+            // 9-bit right shift. Intuitively, if we shift the clipped
+            // value left by 7, and perform mulhi, which shifts the product
+            // right by 16 bits, then we will net a right shift of 9 bits.
 
+    #if defined(USE_NEON)
+        for (Color c : {us, ~us})
+        {
+            const vec_t* in0 = reinterpret_cast<const vec_t*>(accumulation[c].data());
+            const vec_t* in1 = in0 + 2 * NumOutputChunks;
+
+            ROLLED_FOR (IndexType j = 0; j < NumOutputChunks; j += 2)
+            {
+        #if defined(__GNUC__)
+                // Three addresses that move on: compilers would rather have one index for all
+                // of them, which they multiply and add again for every vector
+                asm("" : "+r"(in0), "+r"(in1), "+r"(out));
+        #endif
+                vec_t packed[2];
+                UNROLLED_FOR (IndexType k = 0; k < 2; ++k)
+                {
+                    static_assert(FtMaxVal == 255);
+
+                    uint16x8_t mul0 = vmull_u8(vqmovun_s16(in0[2 * k]), vqmovun_s16(in1[2 * k]));
+                    uint16x8_t mul1 =
+                      vmull_u8(vqmovun_s16(in0[2 * k + 1]), vqmovun_s16(in1[2 * k + 1]));
+
+                    uint8x16x2_t uzp =
+                      vuzpq_u8(vreinterpretq_u8_u16(mul0), vreinterpretq_u8_u16(mul1));
+                    packed[k] = out[k] = vreinterpretq_s16_u8(vshrq_n_u8(uzp.val[1], 1));
+                }
+
+                cursor.record2(packed[0], packed[1]);
+                in0 += 4;
+                in1 += 4;
+                out += 2;
+            }
+        }
+    #else
         // One rolled loop for both sides: the straight code of eight copies costs more time in
         // misses of the instruction cache than the few jumps do.
         ROLLED_FOR (IndexType j = 0; j < 2 * NumOutputChunks; j += 2)
@@ -265,20 +299,13 @@ class FeatureTransformer {
 
                 static_assert(FtMaxVal == 255);
 
-    #if defined(USE_NEON)
-                uint16x8_t mul0 = vmull_u8(vqmovun_s16(acc0a), vqmovun_s16(acc1a));
-                uint16x8_t mul1 = vmull_u8(vqmovun_s16(acc0b), vqmovun_s16(acc1b));
-
-                uint8x16x2_t uzp = vuzpq_u8(vreinterpretq_u8_u16(mul0), vreinterpretq_u8_u16(mul1));
-                uint8x16_t   pab = vshrq_n_u8(uzp.val[1], 1);
-                vec_t        result = reinterpret_cast<vec_t>(pab);
-    #elif defined(USE_LSX) || defined(USE_LASX)
+        #if defined(USE_LSX) || defined(USE_LASX)
                 vec_t pa = vec_packus_16(acc0a, acc0b);
                 vec_t pb = vec_packus_16(acc1a, acc1b);
 
                 vec_t hi     = vec_mulhi_8(pa, pb);
                 vec_t result = vec_srli_8(hi, 1);
-    #elif defined(__wasm__)
+        #elif defined(__wasm__)
                 // _mm_mulhi_epi16 is lowered to 32-bit multiplies, so we take
                 // a similar approach as the NEON path.
                 vec_t mul0 = vec_packus_16(acc0a, acc0b);
@@ -291,7 +318,7 @@ class FeatureTransformer {
                 vec_t merged = wasm_i8x16_shuffle(low, hi, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21,
                                                   23, 25, 27, 29, 31);
                 vec_t result = wasm_u8x16_shr(merged, 1);
-    #else
+        #else
                 vec_t sum0a = vec_slli_16(vec_max_16(vec_min_16(FtMax, acc0a), Zero), shift);
                 vec_t sum0b = vec_slli_16(vec_max_16(vec_min_16(FtMax, acc0b), Zero), shift);
                 vec_t sum1a = vec_min_16(FtMax, acc1a);
@@ -301,13 +328,14 @@ class FeatureTransformer {
                 vec_t pb = vec_mulhi_16(sum0b, sum1b);
 
                 vec_t result = vec_packus_16(pa, pb);
-    #endif
+        #endif
 
                 packed[k] = out[j + k] = result;
             }
 
             cursor.record2(packed[0], packed[1]);
         }
+    #endif
 
 #else
 
