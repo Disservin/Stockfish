@@ -97,6 +97,13 @@ const std::array<int, MAX_MOVES> reductions = [] {
     return table;
 }();
 
+// 64 * log2(n) for n >= 1
+int log2_64(u64 n) {
+    assert(n >= 1);
+    int m = msb(n);
+    return 64 * m + int((n << (63 - m)) >> 57 & 63);
+}
+
 // (*Scalers):
 // The values with Scaler asterisks have proven non-linear scaling.
 // They are optimized to time controls of 180 + 1.8 and longer,
@@ -1373,6 +1380,7 @@ moves_loop:  // When in check, search starts here
             Depth singularDepth = newDepth / 2;
 
             ss->excludedMove = move;
+            u64 nodesBefore  = nodes;
             value = search<NonPV>(pos, ss, singularBeta - 1, singularBeta, singularDepth, cutNode);
             ss->excludedMove = Move::none();
 
@@ -1383,6 +1391,17 @@ moves_loop:  // When in check, search starts here
                                  - 383 * ttMoveHistory / 32768 - (ss->ply > rootDepth) * 37;
                 int tripleMargin = 70 + 267 * PvNode - 198 * !ttCapture + 79 * ss->ttPv - corrValAdj
                                  - (ss->ply > rootDepth) * 42;
+
+                // Compare the size of the singular search tree with size expected for
+                // this depth, normalized by the typical spread at that depth.
+                // If it took less nodes than expected, the node is very singular, thus
+                // make double and triple extensions more likely, and vice versa.
+                int sd       = singularDepth;
+                int expected = 62 + 186 * sd / (sd + 6);
+                int spread   = 33 + 204 * sd / (sd + 6);
+                int surprise = (log2_64(nodes - nodesBefore + 1) - expected) * 64 / spread;
+                doubleMargin += surprise * 80 / 64 + 2 - 131 * sd / (sd + 3);
+                tripleMargin += surprise * 65 / 64 + 1 - 63 * sd / (sd + 5);
 
                 extension =
                   1 + (value < singularBeta - doubleMargin) + (value < singularBeta - tripleMargin);
