@@ -1117,7 +1117,7 @@ Value Search::Worker::search(
         && !is_loss(beta) && !is_win(eval))
     {
         Value futilityMult = std::min(45 + depth * 4, 87);
-        futilityMult -= 20 * !ss->ttHit;
+        futilityMult -= 20 * !ttData.move;
 
         Value futilityMargin = futilityMult * depth
                              - (2790 * improving + 316 * opponentWorsening) * futilityMult / 1024
