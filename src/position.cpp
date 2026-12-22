@@ -1010,10 +1010,17 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
         st->epSquare = SQ_NONE;
     }
 
-    // Update castling rights.
-    k ^= Zobrist::castling[st->castlingRights];
-    st->castlingRights &= ~(castlingRightsMask[from] | castlingRightsMask[to]);
-    k ^= Zobrist::castling[st->castlingRights];
+    // Update castling rights. Most positions have none left to lose.
+    if (st->castlingRights)
+    {
+        const int lost = st->castlingRights & (castlingRightsMask[from] | castlingRightsMask[to]);
+        if (lost)
+        {
+            k ^= Zobrist::castling[st->castlingRights];
+            st->castlingRights ^= lost;
+            k ^= Zobrist::castling[st->castlingRights];
+        }
+    }
 
     // If the moving piece is a pawn do some special extra work
     if (type_of(pc) == PAWN)
