@@ -367,8 +367,11 @@ class Worker {
     int                selDepth, nmpMinPly;
     Depth              rootDepth;
     bool               seekMate = false;
-    usize              pvIdx, pvLast;
 
+    // First root move as it stands, also in the middle of an iteration: the clock counts the threads
+    RelaxedAtomic<Move> bestMoveNow;
+
+    usize              pvIdx, pvLast;
     RelaxedAtomic<u64> tbHits, bestMoveChanges;
 
     LimitsType limits;

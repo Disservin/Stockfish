@@ -31,6 +31,7 @@
 #include <memory>
 #include <ratio>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "bitboard.h"
@@ -641,18 +642,32 @@ bool Search::Worker::iterative_deepening() {
             double reduction =
               (1.468 + mainThread->previousTimeReduction) / (2.284 * timeReduction);
 
-            // Age out and update PV variability metric
+            std::unordered_map<Move, int, Move::MoveHash> votes;
+            int                                           voters = 0, agree = 0;
+
+            // Age out and update PV variability metric. How many threads hold the same move now?
             totBestMoveChanges /= 2;
             for (auto&& th : threads)
             {
                 totBestMoveChanges += th->worker->bestMoveChanges;
                 th->worker->bestMoveChanges = 0;
+
+                if (const Move move = th->worker->bestMoveNow)
+                {
+                    ++voters;
+                    agree = std::max(agree, ++votes[move]);
+                }
             }
 
-            double bestMoveInstability = 1.077 + 2.229 * totBestMoveChanges / threads.size();
+            double bestMoveInstability =
+              1.077 + (voters > 1 ? 1.8 : 2.229) * totBestMoveChanges / threads.size();
 
             double highBestMoveEffort = std::clamp(
               interpolate(i64(nodesEffort), i64(75800), i64(104510), 0.969, 0.714), 0.693, 0.838);
+
+            // With several threads their agreement takes the place of the share of the nodes
+            if (voters > 1)
+                highBestMoveEffort = 0.78 + 0.7 * (voters - agree) / voters;
 
             double totalTime = mainThread->tm.optimum() * fallingEval * reduction
                              * bestMoveInstability * highBestMoveEffort;
@@ -1658,11 +1673,15 @@ moves_loop:  // When in check, search starts here
                 assert((ss + 1)->pv);
                 rm.update_pv(value, alpha, beta, selDepth, *(ss + 1)->pv);
 
-                // We record how often the best move has been changed in each iteration.
+                // We record the best move, and how often it has been changed in each iteration.
                 // This information is used for time management. In MultiPV mode,
                 // we must take care to only do this for the first PV line.
-                if (moveCount > 1 && !pvIdx)
-                    ++bestMoveChanges;
+                if (!pvIdx)
+                {
+                    bestMoveNow = move;
+                    if (moveCount > 1)
+                        ++bestMoveChanges;
+                }
             }
             else
                 // All other moves but the PV are set to the lowest value: this
