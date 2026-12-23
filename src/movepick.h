@@ -57,7 +57,7 @@ class MovePicker {
                const Search::Stack*);
     MovePicker(const Position&, Move, int, const CapturePieceToHistory*);
     Move next_move();
-    void skip_quiet_moves();
+    void skip_quiet_moves(bool skip);
 
    private:
     // Whatever works with vectors is not inlined: next_move() would have to align its stack at

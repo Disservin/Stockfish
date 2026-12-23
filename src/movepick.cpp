@@ -695,18 +695,24 @@ dispatch:
     case INIT_FIRST_STAGE :
         if (first_stage == EVASION)
             generate_and_score<EVASIONS>();
-        else
+        else if (first_stage == GOOD_CAPTURE)
         {
             // The quiet moves come next, if no capture is good enough
-            if (first_stage == GOOD_CAPTURE && !skipQuiets)
+            if (!skipQuiets)
                 prefetch_history_rows();
             generate_and_score<CAPTURES>();
+
+            stage = GOOD_CAPTURE;
+            goto good_capture;
         }
+        else
+            generate_and_score<CAPTURES>();
 
         stage = first_stage;
         goto dispatch;
 
     case GOOD_CAPTURE :
+good_capture:
         if (const Move move = select([&](Move m, int score) {
                 if (pos.see_ge(m, -score / 18))
                     return true;
@@ -781,6 +787,6 @@ dispatch:
     }
 }
 
-void MovePicker::skip_quiet_moves() { skipQuiets = true; }
+void MovePicker::skip_quiet_moves(bool skip) { skipQuiets |= skip; }
 
 }  // namespace Stockfish

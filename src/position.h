@@ -178,6 +178,7 @@ class Position {
     bool  is_chess960() const;
     bool  is_draw(int ply) const;
     bool  is_repetition(int ply) const;
+    bool  may_repeat() const;
     bool  upcoming_repetition(int ply) const;
     bool  has_repeated() const;
     int   rule50_count() const;
@@ -226,7 +227,7 @@ class Position {
                      DirtyThreats* const dts = nullptr,
                      DirtyPiece* const   dp  = nullptr);
     template<bool AfterMove = false>
-    Key                  adjust_key50(Key k) const;
+    static Key           adjust_key50(Key k, int rule50);
     static constexpr u64 placement_bit(Key nonPawnKey) { return u64(1) << (nonPawnKey >> 58); }
 
     // Data members. What every node needs lies in the first four cache lines.
@@ -386,11 +387,17 @@ inline const Bitboard* Position::all_threats() const {
     return st->threats;
 }
 
-inline Key Position::key() const { return adjust_key50(st->key); }
+inline Key Position::key() const { return adjust_key50(st->key, st->rule50); }
 
 template<bool AfterMove>
-inline Key Position::adjust_key50(Key k) const {
-    return st->rule50 < 14 - AfterMove ? k : k ^ make_key((st->rule50 - (14 - AfterMove)) / 8) << 1;
+inline Key Position::adjust_key50(Key k, int rule50) {
+    return rule50 < 14 - AfterMove ? k : k ^ make_key((rule50 - (14 - AfterMove)) / 8) << 1;
+}
+
+// Whether the opponent is back where he was before one of his earlier moves. If not, there can be
+// no upcoming repetition.
+inline bool Position::may_repeat() const {
+    return st->leftPlacements & placement_bit(st->nonPawnKey[~sideToMove]);
 }
 
 inline Key Position::pawn_key() const { return st->pawnKey ^ sideToMove; }

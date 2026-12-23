@@ -1221,8 +1221,9 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     // occurrence of the same position, negative in the 3-fold case, or zero
     // if the position was not repeated. Our pieces have to stand as they did
     // before one of our earlier moves, else there is no need to look back.
-    const u64 left     = st->repWindow ? st->leftPlacements : 0;
-    st->leftPlacements = st->repWindow ? left | placement_bit(previousSt->nonPawnKey[us]) : 0;
+    const u64 window   = st->repWindow ? ~u64(0) : 0;
+    const u64 left     = st->leftPlacements & window;
+    st->leftPlacements = left | (placement_bit(previousSt->nonPawnKey[us]) & window);
     st->repetition     = 0;
 
     if (left & placement_bit(st->nonPawnKey[us]))
@@ -1694,10 +1695,8 @@ Key Position::prefetch_key(Move m) const {
 
     k ^= Zobrist::psq[captured][to] ^ Zobrist::psq[pc][to] ^ Zobrist::psq[pc][from];
 
-    if (captured || type_of(pc) == PAWN)
-        return k;
-
-    return adjust_key50<true>(k);
+    // Captures and pawn moves set the counter back
+    return adjust_key50<true>(k, st->rule50 * !((type_of(pc) == PAWN) | bool(captured)));
 }
 
 // Helper used to do/undo a castling move. This is a bit
@@ -1957,8 +1956,7 @@ bool Position::has_repeated() const {
 // This function accurately matches the outcome of is_draw() over all legal moves.
 bool Position::upcoming_repetition(int ply) const {
 
-    // The opponent has to be back where he was before one of his earlier moves
-    if (!(st->leftPlacements & placement_bit(st->nonPawnKey[~sideToMove])))
+    if (!may_repeat())
         return false;
 
     Key originalKey = st->key;

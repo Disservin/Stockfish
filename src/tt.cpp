@@ -245,8 +245,8 @@ int TranspositionTable::hashfull(int maxAge) const {
     int cnt = 0;
     for (int i = 0; i < 1000; ++i)
         for (int j = 0; j < ClusterSize; ++j)
-            cnt += table[i].entry[j].is_occupied()
-                && table[i].entry[j].relative_age(generation8) <= maxAge;
+            cnt += int(table[i].entry[j].is_occupied())
+                 & (table[i].entry[j].relative_age(generation8) <= maxAge);
 
     return cnt / ClusterSize;
 }
