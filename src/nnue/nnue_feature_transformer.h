@@ -194,6 +194,18 @@ class FeatureTransformer {
         return !stream.fail();
     }
 
+    // Tells in which order the rows of weights lie in memory
+    static usize get_layout_hash() {
+        usize h = 0;
+
+        for (const auto& features :
+             {ThreatFeatureSet::features_of_rows(), PairFeatureSet::features_of_rows()})
+            hash_combine(h, hash_bytes(reinterpret_cast<const char*>(features.data()),
+                                       features.size() * sizeof(features[0])));
+
+        return h;
+    }
+
     usize get_content_hash() const {
         usize h = 0;
 
