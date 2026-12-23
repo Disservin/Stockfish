@@ -310,18 +310,11 @@ struct DirtyPiece {
 
 // Keep track of what threats change on the board (used by NNUE)
 struct DirtyThreat {
-    #ifdef USE_AVX512ICL
-    static constexpr int PcSqOffset         = 0;
-    static constexpr int ThreatenedSqOffset = 8;
-    static constexpr int ThreatenedPcOffset = 16;
-    static constexpr int PcOffset           = 20;
-    #else
     // Squares and pieces are read together as positions in two tables, see FullThreats
     static constexpr int ThreatenedSqOffset = 0;
     static constexpr int PcSqOffset         = 6;
     static constexpr int PcOffset           = 12;
     static constexpr int ThreatenedPcOffset = 16;
-    #endif
 
     DirtyThreat() { /* don't initialize data */ }
     DirtyThreat(u32 raw) :
@@ -345,8 +338,7 @@ struct DirtyThreat {
 // Moving a piece also can reveal at most 8 discovered attacks.
 // This implies that a non-castling move can change at most (8 + 16) * 3 + 8 = 80 features.
 // By similar logic, a castling move can change at most (5 + 1 + 3 + 9) * 2 = 36 features.
-// Thus, 80 should work as an upper bound. Finally, 16 entries are added to accommodate
-// unmasked vector stores near the end of the list.
+// Thus, 80 should work as an upper bound, and 96 leaves some room.
 
 using DirtyThreatList = ValueList<DirtyThreat, 96>;
 

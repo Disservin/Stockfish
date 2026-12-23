@@ -448,7 +448,7 @@ class FeatureTransformer {
 
     // Rows of threats and pawn pairs are concatenated into one array to allow for a single index
     // to address either. The first row of a pawn pair is at index ThreatFeatureSet::Dimensions.
-    // Blocks of four rows are aligned for RowLists::turn().
+    // Blocks of four rows are aligned for RowLists::list_turned().
     static_assert(PairFeatureSet::IndexBase == ThreatFeatureSet::Dimensions);
     static_assert(ThreatFeatureSet::Dimensions % 4 == 0);
 

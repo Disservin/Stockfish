@@ -95,7 +95,8 @@ void AccumulatorStack::reset() noexcept {
     new (&accumulators[0].dirtyThreats) DirtyThreats;
     new (&accumulators[0].dirtyPawnPairs) DirtyPawnPairs;
 
-    // No move leads to the root, any key will do that is not the one of a side to be computed
+    // No move leads to the root, so nobody looks for its key. It must only differ from the zeros
+    // below, or both sides would count as computed.
     accumulators[0].key = 1;
     accumulators[0].computedKey.fill(0);
     size = 1;
@@ -490,8 +491,7 @@ static_assert(RowLists::MaxRows == MaxRows && RowLists::RowSize == Dimensions);
 
 #ifdef USE_AVX512ICL
 
-// Writes the addresses of some rows of weights, returns the end of the list. Takes a pointer and
-// not the list, as GCC 11 mixes up the bounds of lists of different size (LTO).
+// Writes the addresses of some rows of weights, returns the end of the list
 sf_always_inline const i8**
 append_rows(const i8** rows, const u16* indices, int size, const i8* weights) {
     // Eight at a time, at least once: what is written behind the end does no harm
@@ -720,10 +720,8 @@ void update_accumulator_incremental(Color                     perspective,
     assert(computed.computed(perspective));
     assert(!target_state.computed(perspective));
 
-    // The size must be enough to contain the largest possible update.
-    // That might depend on the feature set and generally relies on the
-    // feature set's update cost calculation to be correct and never allow
-    // updates with more added/removed features than MaxActiveDimensions.
+    // The lists have room for all features that can be active at a time, and an update changes
+    // fewer of them.
     const bool              forward = &target_state > &computed;
     const AccumulatorState& later   = forward ? target_state : computed;
 

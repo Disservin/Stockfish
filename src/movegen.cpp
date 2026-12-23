@@ -78,8 +78,8 @@ inline Move* splat_pawn_moves(Move* moveList, Bitboard to_bb) {
     return moveList;
 }
 
-// Two moves at a time without a jump, as most pieces have no more than two and nobody can foretell
-// how many. What is written after the last one will be written over.
+// Two moves at a time and no branch on their number, as most pieces have no more than two and how
+// many is unpredictable. What is written after the last one will be written over.
 inline Move* splat_moves(Move* moveList, Square from, Bitboard to_bb) {
     do
     {

@@ -1523,8 +1523,8 @@ moves_loop:  // When in check, search starts here
             r -= moveCount * 70;
             r -= divide<25622>(std::abs(correctionValue));
 
-            // Many of the conditions below hold about every second time, and a jump that cannot be
-            // foretold takes longer than what it leaves out. So they are factors.
+            // Many of the conditions below hold about every second time, and an unpredictable
+            // branch takes longer than what it leaves out. So they are factors.
 
             // Increase reduction for cut nodes
             r += cutNode * (4267 + 1031 * !ttData.move);
