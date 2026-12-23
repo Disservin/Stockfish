@@ -135,6 +135,25 @@ sf_always_inline __m512i masks_by_square(__m512i masks) {
     return _mm512_gf2p8affine_epi64_epi8(_mm512_set1_epi64(0x8040201008040201), ranks, 0);
 }
 
+// The values at 16 places of a table. To load them one by one takes fewer operations than a gather
+// instruction on AMD, and Intel's processors before Sapphire Rapids gather slowly since their
+// microcode closes the leak called Downfall.
+template<typename T>
+sf_always_inline __m512i look_up(const T* table, __m512i places) {
+    alignas(64) u32 p[16];
+    _mm512_store_si512(p, places);
+
+    const auto at = [&](int i) { return table[p[i]]; };
+
+    if constexpr (sizeof(T) == 4)
+        return _mm512_setr_epi32(at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7), at(8),
+                                 at(9), at(10), at(11), at(12), at(13), at(14), at(15));
+    else
+        return _mm512_cvtepi16_epi32(_mm256_setr_epi16(at(0), at(1), at(2), at(3), at(4), at(5),
+                                                       at(6), at(7), at(8), at(9), at(10), at(11),
+                                                       at(12), at(13), at(14), at(15)));
+}
+
 // A table with one entry per piece, the same for both colors
 template<typename F>
 constexpr auto by_piece(F f) {
@@ -316,7 +335,7 @@ sf_never_inline void MovePicker::generate_quiets() {
     const auto table = [](const auto& t) { return _mm512_load_si512(t.data()); };
 
     // One byte for every square. Threats: bit 7 for all pieces, the next ones for each type.
-    const int*    mainHist = reinterpret_cast<const int*>(&(*mainHistory)[us]);
+    const i16*    mainHist = reinterpret_cast<const i16*>(&(*mainHistory)[us]);
     const __m512i board    = _mm512_loadu_si512(pos.piece_array().data());
     const __m512i threats  = masks_by_square(_mm512_loadu_si512(pos.all_threats()));
     const __m512i slots    = _mm512_loadu_si512(QuietSums::Slots.data());
@@ -329,9 +348,8 @@ sf_never_inline void MovePicker::generate_quiets() {
     for (int i = 0; i < n; i += 16)
     {
         const u16     valid = u16(_bzhi_u32(0xFFFF, std::min(n - i, 16)));
-        const __m512i zero  = _mm512_setzero_si512();
-        const __m512i m =
-          _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(moves + i)));
+        const __m512i m     = _mm512_maskz_cvtepu16_epi32(
+          valid, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(moves + i)));
 
         // Byte lookups use the lowest six bits of an index, those of 16 numbers the lowest four
         const auto byte = [](__m512i index, __m512i bytes) {
@@ -348,9 +366,9 @@ sf_never_inline void MovePicker::generate_quiets() {
                                     _mm512_permutexvar_epi8(m, slots), _mm512_set1_epi32(63), 0xF8);
 
         // histories
-        __m512i       value = _mm512_mask_i32gather_epi32(zero, valid, cell, sums.rows, 4);
-        const __m512i main  = _mm512_mask_i32gather_epi32(zero, valid, m, mainHist, 2);
-        value = _mm512_add_epi32(value, _mm512_srai_epi32(_mm512_slli_epi32(main, 16), 15));
+        const __m512i main = look_up(mainHist, m);
+
+        __m512i value = _mm512_add_epi32(look_up(sums.rows, cell), _mm512_slli_epi32(main, 1));
 
         // penalty for moving to a square threatened by a lesser piece
         // or bonus for escaping an attack by a lesser piece.
