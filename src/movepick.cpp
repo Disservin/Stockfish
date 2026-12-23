@@ -26,6 +26,8 @@
 
 #ifdef USE_AVX512ICL
     #include <immintrin.h>
+#elif defined(USE_NEON)
+    #include <arm_neon.h>
 #endif
 
 #include "attacks.h"
@@ -617,8 +619,27 @@ int MovePicker::largest_key_below(int key) const {
     // Taken as unsigned numbers, the differences to smaller keys are larger than those to others
     u32 best = 0;
 
+#if defined(USE_NEON) && USE_NEON >= 8
+    // Four maxima side by side: with a single one every step would have to wait for the one before,
+    // which takes two cycles on these processors
+    static_assert(KeyBlock == 16);
+    const uint32x4_t below      = vdupq_n_u32(u32(key));
+    uint32x4_t       largest[4] = {vdupq_n_u32(0), vdupq_n_u32(0), vdupq_n_u32(0), vdupq_n_u32(0)};
+
+    ROLLED_FOR (int i = 0; i < end; i += KeyBlock)
+        UNROLLED_FOR (int k = 0; k < 4; ++k)
+        {
+            const uint32x4_t next = vreinterpretq_u32_s32(vld1q_s32(&keys[i + 4 * k]));
+
+            largest[k] = vmaxq_u32(largest[k], vsubq_u32(next, below));
+        }
+
+    best =
+      vmaxvq_u32(vmaxq_u32(vmaxq_u32(largest[0], largest[1]), vmaxq_u32(largest[2], largest[3])));
+#else
     for (int i = 0; i < end; ++i)
         best = std::max(best, u32(keys[i]) - u32(key));
+#endif
 
     return best >> 31 ? int(best + u32(key)) : NoKey;
 }
@@ -696,6 +717,21 @@ Move MovePicker::select(Pred filter) {
 
     return Move::none();
 }
+
+#if defined(USE_NEON)
+// The move that will be given out next if nothing changes, only to fetch data for it. There is no
+// list yet while the move of the transposition table is searched.
+Move MovePicker::peek() const {
+
+    if (stage == INIT_FIRST_STAGE || (skipQuiets && stage != GOOD_CAPTURE))
+        return Move::none();
+
+    const int i = stage == GOOD_REST || stage == BAD_REST ? rest
+                : nextKey == NoKey                        ? count
+                                                          : -nextKey & (KeyScale - 1);
+    return i < count ? moves[i] : Move::none();
+}
+#endif
 
 // This is the most important method of the MovePicker class. We emit one
 // new legal move on every call until there are no more moves left,

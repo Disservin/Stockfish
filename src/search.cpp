@@ -1485,6 +1485,13 @@ moves_loop:  // When in check, search starts here
 
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
+#if defined(USE_NEON)
+        // The hash entry of the next move is fetched while this one is searched. That helps cores
+        // of their own, and costs a little where two threads share one.
+        if (const Move next = mp.peek())
+            prefetch_entry(pos, next);
+#endif
+
         // Step 17. Make the move
         do_move(pos, move, givesCheck, capture, *ss);
 
