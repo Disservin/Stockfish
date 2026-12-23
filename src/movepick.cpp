@@ -580,7 +580,7 @@ void MovePicker::finish_quiets(int best) {
         for (int i = 0; i < count; ++i)
             keys[i] += KeyScale * (8 * (*lowPlyHistory)[ply][moves[i].raw()] / (1 + ply));
 
-    out.fill(0);
+    out = {};
 
     if (ply < LOW_PLY_HISTORY_SIZE || (best != NoKey && keys[-best & (KeyScale - 1)] != best))
         best = largest_key_below(FirstKey);

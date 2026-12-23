@@ -48,9 +48,9 @@ struct alignas(64) StateInfo {
     Key    pawnKey;
     Key    nonPawnKey[COLOR_NB];
     Value  nonPawnMaterial[COLOR_NB];
-    int    castlingRights;
     int    rule50;
     u16    repWindow;
+    u8     castlingRights;
     Square epSquare;
 
     // Layer stack of the network by side to move and piece-square block by perspective.
@@ -60,7 +60,10 @@ struct alignas(64) StateInfo {
 
     // Recomputed by every move, but read together with the fields above
     Piece capturedPiece;
-    int   repetition;
+    i16   repetition;
+
+    // The placements either side has left since the last irreversible move, one bit each
+    u64 leftPlacements;
 
     // Not copied when making a move (will be recomputed anyhow). A null move keeps the
     // fields up to and including piecePlacement.
@@ -222,7 +225,8 @@ class Position {
                      DirtyThreats* const dts = nullptr,
                      DirtyPiece* const   dp  = nullptr);
     template<bool AfterMove = false>
-    Key adjust_key50(Key k) const;
+    Key                  adjust_key50(Key k) const;
+    static constexpr u64 placement_bit(Key nonPawnKey) { return u64(1) << (nonPawnKey >> 58); }
 
     // Data members. What every node needs lies in the first four cache lines.
     alignas(64) std::array<Piece, SQUARE_NB> board;
