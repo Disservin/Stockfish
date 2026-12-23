@@ -173,7 +173,7 @@ struct RowLists {
 
     // An update walks all of its rows side by side, and what it waits for are their first lines
     static void fetch([[maybe_unused]] const i8* row) {
-#if defined(USE_SSE2)
+#if defined(USE_AVX2)
         prefetch(row);
         prefetch(row + CacheLineSize);
 #endif
@@ -181,10 +181,12 @@ struct RowLists {
 
     // So these are fetched as soon as a row is known. With AVX-512 this is done right before the
     // update. ARM is faster with less: the changed threats and pawn pairs, into the second level.
+    // So are x86 CPUs without AVX2: a prefetch of a line that is there already takes Ivy Bridge
+    // 43 cycles.
     template<bool Changed = false>
     static const i8* fetched_row(const i8* weights, usize index) {
         const i8* r = row(weights, index);
-#if defined(USE_SSE2) && !defined(USE_AVX512)
+#if defined(USE_AVX2) && !defined(USE_AVX512)
         fetch(r);
 #else
         if constexpr (Changed)

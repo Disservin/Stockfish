@@ -260,9 +260,11 @@ std::array<const char*, 6> MovePicker::history_rows(Piece pc) const {
 
 // The scores of the quiet moves need these rows for every type of piece we have, all at once,
 // and most of them have to come from far away. Always inline, because GCC 12 and 13 drop every
-// call of a function that does nothing but prefetch.
+// call of a function that does nothing but prefetch. Not on x86 CPUs without AVX2: on Ivy Bridge
+// a prefetch of a line that is in the cache already takes 43 cycles.
 sf_always_inline void MovePicker::prefetch_history_rows() const {
 
+#if !defined(USE_SSE2) || defined(USE_AVX2)
     const Color us = pos.side_to_move();
 
     ROLLED_FOR (PieceType pt = PAWN; pt <= KING; ++pt)
@@ -272,6 +274,7 @@ sf_always_inline void MovePicker::prefetch_history_rows() const {
                 prefetch(row);
                 prefetch(row + 64);
             }
+#endif
 }
 
 // Generates captures or evasions and assigns a numerical value to each move, used for ordering.
