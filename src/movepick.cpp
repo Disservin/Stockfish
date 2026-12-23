@@ -21,6 +21,7 @@
 #include <algorithm>  // IWYU pragma: keep
 #include <array>
 #include <cassert>
+#include <initializer_list>
 #include <limits>
 
 #ifdef USE_AVX512ICL
@@ -32,6 +33,7 @@
 #include "misc.h"
 #include "position.h"
 #include "search.h"
+// IWYU pragma: no_include "syzygy/tbprobe.h"
 
 namespace Stockfish {
 

@@ -21,7 +21,6 @@
 #include "full_threats.h"
 
 #include <array>
-#include <cstdint>
 #include <initializer_list>
 
 #if defined(USE_AVX512ICL)

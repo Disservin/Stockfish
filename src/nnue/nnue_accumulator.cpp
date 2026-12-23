@@ -21,10 +21,9 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <cstring>
 #include <new>
 #include <type_traits>  // IWYU pragma: keep
-#include <utility>
+#include <utility>      // IWYU pragma: keep
 
 #include "../bitboard.h"
 #include "../misc.h"

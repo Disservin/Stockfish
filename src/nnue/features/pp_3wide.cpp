@@ -20,8 +20,7 @@
 
 #include <algorithm>
 #include <array>
-#include <cassert>
-#include <cstdint>
+#include <initializer_list>
 
 #include "../../bitboard.h"
 #include "../../misc.h"
