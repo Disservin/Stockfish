@@ -116,6 +116,9 @@ class FeatureTransformer {
 #endif
     }();
 
+    static constexpr std::array<usize, 16> EvenOddOrder = {0, 8,  1, 9,  2, 10, 3, 11,
+                                                           4, 12, 5, 13, 6, 14, 7, 15};
+
     static constexpr u32 combine_hash(std::initializer_list<u32> hashes) {
         u32 hash = 0;
         for (const auto component_hash : hashes)
@@ -139,7 +142,12 @@ class FeatureTransformer {
         // With USE_PAIRED_WIDENING_ADD the unpack step is the inverse of the packus
         // step, so we don't need to permute the weights at all. But maddubs wants unsigned
         // weights: store them with an offset of 128.
-#if !defined(USE_PAIRED_WIDENING_ADD)
+        // With USE_EVEN_ODD_WIDENING the even bytes of a vector of weights are added to the first
+        // of two vectors that are packed later on, the odd bytes to the second.
+#if defined(USE_EVEN_ODD_WIDENING)
+        permute<1, EvenOddOrder>(weights);
+        permute<1, EvenOddOrder>(threatAndPpWeights);
+#elif !defined(USE_PAIRED_WIDENING_ADD)
         permute<8, PackusEpi16Order>(weights);
         permute<8, PackusEpi16Order>(threatAndPpWeights);
 #else
