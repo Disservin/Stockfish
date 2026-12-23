@@ -237,7 +237,7 @@ void FullThreats::list_active_rows(Color                   perspective,
           u32(pos.piece_on(to)) << 16 | u32(pos.piece_on(from)) << 12 | u32(from) << 6 | u32(to);
         const u32 number = row_number(threat ^ mirror);
 
-        *added = RowLists::row(weights, number / 4 ^ perspective);
+        *added = RowLists::fetched_row(weights, number / 4 ^ perspective);
         added += ~number >> 1 & 1;
     };
 
@@ -520,9 +520,7 @@ void FullThreats::list_changed_rows(Color                   perspective,
         const u32   raw    = dirty.raw();
         const usize add    = (raw >> 31) ^ u32(takeBack);
         const u32   number = row_number(raw ^ mirror);
-        const i8*   row    = RowLists::row(weights, number / 4 ^ perspective);
-
-        prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(row);
+        const i8*   row    = RowLists::fetched_row<true>(weights, number / 4 ^ perspective);
 
         const usize valid = ~number >> 1 & 1;
         removed[-1]       = row;

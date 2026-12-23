@@ -350,23 +350,24 @@ sf_always_inline void increment_index(IndexType& j) { j += Tiling::TileHeight; }
 // The tile loops below walk all changed weight rows together, one tile at a time,
 // and the hardware prefetcher doesn't keep up with that many rows. Prefetch the
 // next tile of a row while its current tile is being added. Behind the last tile of
-// a row lies another row, and lines of it in the cache would only be in the way: the
-// last tile is followed by itself. Rows of only two tiles (AVX-512) get no lead time
-// from this and are faster without it, and so are AMD Zen 1/2, which only get builds
-// without pext.
+// a row lies another row, and lines of it in the cache would only be in the way.
+// Rows of only two tiles (AVX-512) get no lead time from this and are faster without
+// it, and so are AMD Zen 1/2, which only get builds without pext.
 [[maybe_unused]] sf_always_inline IndexType next_tile(IndexType j) {
     return std::min(j + Tiling::TileHeight, Dimensions - Tiling::TileHeight);
 }
 
     #if defined(USE_PEXT)
-sf_always_inline void prefetch_tile(const i8* row, usize j) {
-    if constexpr (Dimensions / Tiling::TileHeight > 2)
-        for (IndexType k = 0; k < Tiling::TileHeight; k += CacheLineSize)
-            prefetch(row + j + k);
-}
+constexpr bool PrefetchTiles = Dimensions / Tiling::TileHeight > 2;
     #else
-[[maybe_unused]] void prefetch_tile(const i8*, usize) {}
+constexpr bool PrefetchTiles = false;
     #endif
+
+[[maybe_unused]] sf_always_inline void prefetch_tile([[maybe_unused]] const i8* tile) {
+    if constexpr (PrefetchTiles)
+        for (IndexType k = 0; k < Tiling::TileHeight; k += CacheLineSize)
+            prefetch(tile + k);
+}
 
     #if !defined(USE_PAIRED_WIDENING_ADD) && !defined(USE_EVEN_ODD_WIDENING)
 template<int sign>
@@ -415,7 +416,7 @@ sf_always_inline Tile apply_feature_single([[maybe_unused]] IndexType j, Tile ac
     }
         #elif defined(USE_SSE2) && !defined(__wasm__) && !defined(__VSX__)
     static_assert(Tiling::NumRegs % 2 == 0);
-    prefetch_tile(data - j, next_tile(j));
+    prefetch_tile(data - j + next_tile(j));
     const vec_t zero = vec_zero();
     UNROLLED_FOR (IndexType k = 0; k < Tiling::NumRegs; k += 2)
     {
@@ -536,12 +537,42 @@ sf_always_inline Tile apply_row_pair(Tile      acc,
     return acc;
 }
 
+// One tile of an update. While row i is added, prefetch_ahead(i) fetches what is needed later.
+template<typename Fetch>
+sf_always_inline void add_rows(IndexType        j,
+                               const i16*       from,
+                               i16*             to,
+                               const i8* const* rows,
+                               const i32*       signs,
+                               int              count,
+                               vec_t            offset,
+                               const Fetch&     prefetch_ahead) {
+    Tile acc = load_tile(j, from);
+    UNROLLED_FOR (IndexType k = 0; k < Tiling::NumRegs; ++k)
+        acc[k] = vec_add_16(acc[k], offset);
+
+    const usize tile = j;
+
+    ROLLED_FOR (int i = 0; i < count; i += 2)
+    {
+        prefetch_ahead(i);
+        prefetch_ahead(i + 1);
+        acc = apply_row_pair(acc, rows[i], rows[i + 1], tile, vec_broadcast_32(signs[i]),
+                             std::make_integer_sequence<int, Tiling::NumRegs / 2>{});
+    }
+
+    store_tile(j, to, acc);
+}
+
 #endif
 
 // All changes of accumulators go through this one function: its code is large, and there is
 // nothing to gain from copies for the different kinds of updates that push each other and the
 // rest of the search out of the instruction cache.
-sf_never_inline void update_accumulator(const i16* from, i16* to, RowLists& lists) {
+sf_never_inline void update_accumulator(const i16*                       from,
+                                        i16*                             to,
+                                        RowLists&                        lists,
+                                        [[maybe_unused]] const RowLists* next = nullptr) {
     // First the rows to subtract, then those to add
     const i8** rows    = lists.removed;
     const int  removed = int(&lists.rows[MaxRows] - rows);
@@ -554,24 +585,27 @@ sf_never_inline void update_accumulator(const i16* from, i16* to, RowLists& list
     const i32*  signs  = &RowSigns[MaxRows - removed];
     const vec_t offset = vec_set_16(i16(128 * (2 * removed - count)));
 
+    #if defined(USE_AVX512)
+    // Two large tiles: there is nothing to fetch on the way, and a second copy of the loop costs
+    // more than the last tile could bring for the next update
+    ROLLED_FOR (int i = 0; i < count; ++i)
+        RowLists::fetch(rows[i]);
+
     ROLLED_FOR (IndexType j = 0; j < Dimensions; increment_index(j))
-    {
-        Tile acc = load_tile(j, from);
-        UNROLLED_FOR (IndexType k = 0; k < Tiling::NumRegs; ++k)
-            acc[k] = vec_add_16(acc[k], offset);
+        add_rows(j, from, to, rows, signs, count, offset, [](int) {});
+    #else
+    constexpr IndexType LastTile = Dimensions - Tiling::TileHeight;
+    ROLLED_FOR (IndexType j = 0; j < LastTile; increment_index(j))
+        add_rows(j, from, to, rows, signs, count, offset,
+                 [&](int i) { prefetch_tile(rows[i] + next_tile(j)); });
 
-        const usize tile = j, next = next_tile(j);
-
-        ROLLED_FOR (int i = 0; i < count; i += 2)
-        {
-            prefetch_tile(rows[i], next);
-            prefetch_tile(rows[i + 1], next);
-            acc = apply_row_pair(acc, rows[i], rows[i + 1], tile, vec_broadcast_32(signs[i]),
-                                 std::make_integer_sequence<int, Tiling::NumRegs / 2>{});
-        }
-
-        store_tile(j, to, acc);
-    }
+    // The last tile fetches the first lines of the rows of the next update
+    if (next)
+        add_rows(LastTile, from, to, rows, signs, count, offset,
+                 [&](int i) { RowLists::fetch(next->removed[i]); });
+    else
+        add_rows(LastTile, from, to, rows, signs, count, offset, [](int) {});
+    #endif
 #elif defined(USE_EVEN_ODD_WIDENING)
     // Every row to subtract goes with one to add, what is left over is multiplied by its sign
     const int   pairs    = std::min(removed, count - removed);
@@ -692,29 +726,31 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
     const Color second = ~first;
 
     const auto* threatPpWeights = &featureTransformer.threatAndPpWeights[0];
-    RowLists    lists;
+    RowLists    lists[2];
 
-    ThreatFeatureSet::list_changed_rows(first, ksq[first], target_state.dirtyThreats,
-                                        threatPpWeights, lists, false);
-    PairFeatureSet::list_changed_rows(first, ksq[first], target_state.dirtyPawnPairs,
-                                      threatPpWeights, lists, false);
-
-    const auto removed = lists.removed, added = lists.added;
-    const auto update = [&](Color c) {
+    // The rows of the pieces of both sides first: they are the ones that are seldom in the caches,
+    // and have the longest way
+    for (const Color c : {first, second})
         PSQFeatureSet::list_changed_rows(c, ksq[c], target_state.dirtyPiece,
-                                         featureTransformer.psq_weights(psqBlock[c]), lists, false);
-        update_accumulator(computed.accumulation[c].data(), target_state.accumulation[c].data(),
-                           lists);
-        target_state.set_computed(c);
-    };
+                                         featureTransformer.psq_weights(psqBlock[c]),
+                                         lists[c == second], false);
 
-    update(first);
+    const auto removed = lists[0].removed, added = lists[0].added;
+    ThreatFeatureSet::list_changed_rows(first, ksq[first], target_state.dirtyThreats,
+                                        threatPpWeights, lists[0], false);
+    PairFeatureSet::list_changed_rows(first, ksq[first], target_state.dirtyPawnPairs,
+                                      threatPpWeights, lists[0], false);
 
-    // The same threats and pawn pairs as the other side sees them, and its own rows of the pieces
-    lists.removed = removed;
-    lists.added   = added;
-    lists.turn(OrientTBL[ksq[WHITE]] == OrientTBL[ksq[BLACK]]);
-    update(second);
+    // The same threats and pawn pairs as the other side sees them
+    lists[1].list_turned(lists[0], removed, added, OrientTBL[ksq[WHITE]] == OrientTBL[ksq[BLACK]]);
+    *lists[1].added = *lists[1].removed;  // one more is fetched if their number is odd
+
+    update_accumulator(computed.accumulation[first].data(), target_state.accumulation[first].data(),
+                       lists[0], &lists[1]);
+    update_accumulator(computed.accumulation[second].data(),
+                       target_state.accumulation[second].data(), lists[1]);
+    target_state.set_computed(first);
+    target_state.set_computed(second);
 }
 
 Bitboard get_changed_pieces(const std::array<Piece, SQUARE_NB>& oldPieces,
@@ -848,7 +884,7 @@ void update_cache_entry(AccumulatorCaches::Entry&           entry,
     lists.added = append_rows(lists.added, added.begin(), added.ssize(), weights);
 #else
     const auto row = [&](Square sq, Piece pc) {
-        return RowLists::row(weights, PSQFeatureSet::make_index(perspective, sq, pc, ksq));
+        return RowLists::fetched_row(weights, PSQFeatureSet::make_index(perspective, sq, pc, ksq));
     };
 
     for (Bitboard r = removedBB; r;)

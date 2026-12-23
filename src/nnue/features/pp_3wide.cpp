@@ -136,7 +136,7 @@ void PP_3Wide::list_active_rows(Color                   perspective,
     const Bitboard black = pos.pieces(BLACK, PAWN);
 
     for_each_pair(perspective, pos.square<KING>(perspective), white | black, white, black,
-                  [&](IndexType index) { *lists.added++ = RowLists::row(weights, index); });
+                  [&](IndexType index) { *lists.added++ = RowLists::fetched_row(weights, index); });
 }
 
 void PP_3Wide::list_changed_rows(Color                   perspective,
@@ -151,11 +151,7 @@ void PP_3Wide::list_changed_rows(Color                   perspective,
     if (before[WHITE] == after[WHITE] && before[BLACK] == after[BLACK])
         return;
 
-    const auto row = [&](IndexType index) {
-        const i8* r = RowLists::row(weights, index);
-        prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(r);
-        return r;
-    };
+    const auto row = [&](IndexType index) { return RowLists::fetched_row<true>(weights, index); };
 
     for_each_pair(perspective, ksq,
                   (after[WHITE] & ~before[WHITE]) | (after[BLACK] & ~before[BLACK]), after[WHITE],
