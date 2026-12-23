@@ -117,25 +117,7 @@ void Network::load(const fs::path& rootDirectory, fs::path evalfilePath, EvalFil
             load_external(directory, evalfilePath, evalFile);
 }
 
-int Network::layer_stack(const Position& pos) const {
-    const Color    stm    = pos.side_to_move();
-    const unsigned band   = (unsigned(pos.count<ALL_PIECES>()) - 1) / 4;
-    const int      queens = 2 * bool(pos.pieces(stm, QUEEN)) + bool(pos.pieces(~stm, QUEEN));
-
-    // Pawn layout: 0 if pawns stand on both board halves, 1 if on one half only, 2 if there are no pawns
-    constexpr Bitboard QueenSide = FileABB | FileBBB | FileCBB | FileDBB;
-    const Bitboard     pawns     = pos.pieces(PAWN);
-    const int          layout    = !(pawns & QueenSide) + !(pawns & ~QueenSide);
-
-    // Drop one officer per side. Any remaining bit means that side has at least two.
-    const auto extraOfficers = [&](Color c) {
-        const Bitboard officers = pos.pieces(c) & ~pos.pieces(PAWN, KING);
-        return officers & (officers - 1);
-    };
-    const bool many = extraOfficers(WHITE) | extraOfficers(BLACK);
-
-    return layerStackIndex[((band * 4 + queens) * 3 + layout) * 2 + many];
-}
+int Network::layer_stack(const Position& pos) const { return layerStackIndex[pos.net_stack()]; }
 
 Value Network::evaluate(const Position&    pos,
                         AccumulatorStack&  accumulatorStack,

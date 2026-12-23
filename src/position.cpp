@@ -648,6 +648,34 @@ void Position::set_state() const {
     st->materialKey = compute_material_key();
 
     st->piecePlacement = pack_pieces(board);
+    set_material_info();
+}
+
+// Computes what the network needs to know about the material on the board
+void Position::set_material_info() const {
+
+    const int  band   = unsigned(count<ALL_PIECES>() - 1) / 4;
+    const bool wQueen = pieces(WHITE, QUEEN), bQueen = pieces(BLACK, QUEEN);
+
+    // Pawn layout: 0 if pawns stand on both board halves, 1 if on one half only, 2 if there are no pawns
+    constexpr Bitboard QueenSide = FileABB | FileBBB | FileCBB | FileDBB;
+    const Bitboard     pawns     = pieces(PAWN);
+    const int          layout    = !(pawns & QueenSide) + !(pawns & ~QueenSide);
+
+    // Drop one officer per side. Any remaining bit means that side has at least two.
+    const Bitboard officers      = pieces() ^ pieces(PAWN, KING);
+    const Bitboard whiteOfficers = officers & pieces(WHITE);
+    const Bitboard blackOfficers = officers & pieces(BLACK);
+    const bool many = (whiteOfficers & (whiteOfficers - 1)) | (blackOfficers & (blackOfficers - 1));
+
+    const int stack     = (band * 12 + layout) * 2 + many;
+    st->netStack[WHITE] = u8(stack + 6 * (2 * wQueen + bQueen));
+    st->netStack[BLACK] = u8(stack + 6 * (2 * bQueen + wQueen));
+
+    // See PSQFeatureSet::block()
+    const bool heavy    = pieces(ROOK, QUEEN);
+    st->netBlock[WHITE] = bQueen ? 2 : heavy;
+    st->netBlock[BLACK] = wQueen ? 2 : heavy;
 }
 
 Key Position::compute_material_key() const {
@@ -1116,6 +1144,10 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     {
         const Bitboard fromTo = from | to;
 
+        byTypeBB[ALL_PIECES] ^= fromTo;
+        byTypeBB[type_of(pc)] ^= fromTo;
+        byColorBB[us] ^= fromTo;
+
         if (captured)
         {
             byTypeBB[ALL_PIECES] ^= to;
@@ -1123,11 +1155,8 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
             byColorBB[them] ^= to;
             pieceCount[captured]--;
             pieceCount[make_piece(them, ALL_PIECES)]--;
+            set_material_info();
         }
-
-        byTypeBB[ALL_PIECES] ^= fromTo;
-        byTypeBB[type_of(pc)] ^= fromTo;
-        byColorBB[us] ^= fromTo;
 
         // One wide store, because the board is read back as a whole right away
         __m512i b = _mm512_loadu_si512(board.data());
@@ -1153,6 +1182,9 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
             remove_piece(from, dts);
             put_piece(toPc, to, dts);
         }
+
+        if (captured || m.type_of() == PROMOTION)
+            set_material_info();
     }
 
     // Set capture piece
