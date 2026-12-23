@@ -380,7 +380,7 @@ class Worker {
 
     const OptionsMap& options;
 
-    // The replica of this thread's NUMA node, so that evaluate() needs no lookup
+    // The replica nearest to this thread, so that evaluate() needs no lookup
     const Eval::NNUE::Network* localNetwork;
 
     // Used by NNUE

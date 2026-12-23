@@ -169,6 +169,9 @@ void Engine::search_clear() {
     // TODO: does not work with multiple instances
     Tablebases::init(options["SyzygyPath"]);  // Free mapped files
 
+    // Threads that are not bound may run on other nodes than before
+    threads.ensure_network_replicated();
+
     if (!dirty)
         return;
 

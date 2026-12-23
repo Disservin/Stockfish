@@ -735,12 +735,31 @@ class NumaConfig {
         return str;
     }
 
+    // The node of the processor the calling thread runs on right now, or "otherwise" if unknown.
+    NumaIndex current_node(NumaIndex otherwise) const {
+        i64 cpu = -1;
+
+#if defined(__linux__) && !defined(__ANDROID__)
+        cpu = sched_getcpu();
+#elif defined(_WIN64)
+        PROCESSOR_NUMBER processor;
+        GetCurrentProcessorNumberEx(&processor);
+        cpu = processor.Group * WIN_PROCESSOR_GROUP_SIZE + processor.Number;
+#endif
+
+        for (NumaIndex n = 0; n < nodes.size(); ++n)
+            if (cpu >= 0 && nodes[n].count(CpuIndex(cpu)))
+                return n;
+
+        return otherwise;
+    }
+
     bool suggests_binding_threads(CpuIndex numThreads) const {
         // If we can reasonably determine that the threads cannot be contained
         // by the OS within the first NUMA node then we advise distributing
-        // and binding threads. When the threads are not bound we can only use
-        // NUMA memory replicated objects from the first node, so when the OS
-        // has to schedule on other nodes we lose performance. We also suggest
+        // and binding threads. When the threads are not bound only the network is
+        // read from the node they run on, so when the OS has to schedule on other
+        // nodes than those of their memory we lose performance. We also suggest
         // binding if there's enough threads to distribute among nodes with minimal
         // disparity. We try to ignore small nodes, in particular the empty ones.
 
@@ -1504,13 +1523,15 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
     LazyNumaReplicatedSystemWide(LazyNumaReplicatedSystemWide&& other) noexcept :
         NumaReplicatedBase(std::move(other)),
         instances(std::exchange(other.instances, {})),
-        contentId(other.contentId) {}
+        contentId(other.contentId),
+        discriminators(std::exchange(other.discriminators, {})) {}
 
     LazyNumaReplicatedSystemWide& operator=(const LazyNumaReplicatedSystemWide&) = delete;
     LazyNumaReplicatedSystemWide& operator=(LazyNumaReplicatedSystemWide&& other) noexcept {
         NumaReplicatedBase::operator=(*this, std::move(other));
-        instances = std::exchange(other.instances, {});
-        contentId = other.contentId;
+        instances      = std::exchange(other.instances, {});
+        contentId      = other.contentId;
+        discriminators = std::exchange(other.discriminators, {});
 
         return *this;
     }
@@ -1527,6 +1548,29 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
         assert(token.get_numa_index() < instances.size());
         ensure_present(token.get_numa_index());
         return *(instances[token.get_numa_index()]);
+    }
+
+    // The copy in the memory nearest to the calling thread. The token says where a bound thread is,
+    // but one that is not bound may run anywhere. Making a copy that is missing takes time, and it
+    // is only worth its memory if other processes can share it.
+    const T& nearest(NumaReplicatedAccessToken token, bool canCreate) const {
+        const NumaIndex here   = get_numa_config().current_node(token.get_numa_index());
+        const usize     memory = discriminators[here];
+
+        if (memory != discriminators[token.get_numa_index()])
+        {
+            // The first of the nodes that have this memory in common
+            const NumaIndex idx = std::find(discriminators.begin(), discriminators.end(), memory)
+                                - discriminators.begin();
+
+            if (instances[idx] != nullptr
+                || (canCreate
+                    && instances[0].get_status()
+                         == SystemWideSharedConstantAllocationStatus::SharedMemory))
+                return (*this)[NumaReplicatedAccessToken(idx)];
+        }
+
+        return (*this)[token];
     }
 
     const T& operator*() const { return *(instances[0]); }
@@ -1571,6 +1615,9 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
     // Otherwise those on the same system NUMA node would not share their memory.
     usize contentId = 0;
 
+    // One for every node, equal for those on the same system NUMA node
+    std::vector<usize> discriminators;
+
     static auto copy_of(const T& value) {
         return [source = &value](T* mem) {
             new (mem) T{*source};
@@ -1578,14 +1625,18 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
         };
     }
 
-    usize get_discriminator(NumaIndex idx) const {
-        const NumaConfig& cfg     = get_numa_config();
-        const NumaConfig& cfg_sys = NumaConfig::from_system(SystemNumaPolicy{}, false);
-        // as a discriminator, locate the hardware/system numadomain this cpuindex belongs to
-        CpuIndex    cpu     = *cfg.nodes[idx].begin();  // get a CpuIndex from NumaIndex
-        NumaIndex   sys_idx = cfg_sys.is_cpu_assigned(cpu) ? cfg_sys.nodeByCpu.at(cpu) : 0;
-        std::string s       = cfg_sys.to_string() + "$" + std::to_string(sys_idx);
-        return static_cast<usize>(hash_string(s));
+    void set_discriminators() {
+        const NumaConfig cfg_sys = NumaConfig::from_system(SystemNumaPolicy{}, false);
+
+        discriminators.clear();
+        for (const auto& cpus : get_numa_config().nodes)
+        {
+            // as a discriminator, locate the hardware/system numadomain this cpuindex belongs to
+            CpuIndex    cpu     = *cpus.begin();  // get a CpuIndex from NumaIndex
+            NumaIndex   sys_idx = cfg_sys.is_cpu_assigned(cpu) ? cfg_sys.nodeByCpu.at(cpu) : 0;
+            std::string s       = cfg_sys.to_string() + "$" + std::to_string(sys_idx);
+            discriminators.push_back(static_cast<usize>(hash_string(s)));
+        }
     }
 
     void ensure_present(NumaIndex idx) const {
@@ -1603,8 +1654,8 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
 
         const NumaConfig& cfg = get_numa_config();
         cfg.execute_on_numa_node(idx, [this, idx]() {
-            instances[idx] = SystemWideSharedConstant<T>(contentId, get_discriminator(idx),
-                                                         copy_of(*instances[0]));
+            instances[idx] =
+              SystemWideSharedConstant<T>(contentId, discriminators[idx], copy_of(*instances[0]));
         });
     }
 
@@ -1621,6 +1672,7 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
     template<typename InitFunc>
     void prepare_replicate(InitFunc&& init) {
         instances.clear();
+        set_discriminators();
 
         const NumaConfig& cfg = get_numa_config();
         // We just need to make sure the first instance is there.
@@ -1628,9 +1680,8 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
         {
             assert(cfg.num_numa_nodes() > 0);
 
-            cfg.execute_on_numa_node(0, [this, &init]() {
-                instances.emplace_back(contentId, get_discriminator(0), init);
-            });
+            cfg.execute_on_numa_node(
+              0, [this, &init]() { instances.emplace_back(contentId, discriminators[0], init); });
 
             // Prepare others for lazy init.
             instances.resize(cfg.num_numa_nodes());
@@ -1638,7 +1689,7 @@ class LazyNumaReplicatedSystemWide: public NumaReplicatedBase {
         else
         {
             assert(cfg.num_numa_nodes() == 1);
-            instances.emplace_back(contentId, get_discriminator(0), init);
+            instances.emplace_back(contentId, discriminators[0], init);
         }
     }
 };

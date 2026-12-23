@@ -119,7 +119,11 @@ void Thread::run_custom_job(std::function<void()> f) {
     cv.notify_one();
 }
 
-void Thread::ensure_network_replicated() { worker->ensure_network_replicated(); }
+void Thread::ensure_network_replicated() {
+    // On the thread itself, because which copy is the nearest depends on where it runs
+    run_custom_job([this]() { worker->ensure_network_replicated(); });
+    wait_for_search_finished();
+}
 
 // Thread gets parked here, blocked on the condition variable
 // when the thread has no work to do.
@@ -228,10 +232,8 @@ void ThreadPool::set(const NumaConfig&                           numaConfig,
                 auto manager =
                   threadId == 0 ? std::make_unique<Search::SearchManager>(updateContext) : nullptr;
 
-                // When not binding threads we want to force all access to happen
-                // from the same NUMA node, because in case of NUMA replicated memory
-                // accesses we don't want to trash cache in case the threads get scheduled
-                // on the same NUMA node.
+                // When not binding threads we do not know where they will run. They all get
+                // the first node here, and look for the nearest copy of the network later.
                 auto binder = doBindThreads ? OptionalThreadToNumaNodeBinder(numaConfig, numaId)
                                                        : OptionalThreadToNumaNodeBinder(numaId);
 

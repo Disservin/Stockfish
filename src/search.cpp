@@ -344,7 +344,7 @@ Search::Worker::Worker(SharedState&                   sharedState,
 
 void Search::Worker::ensure_network_replicated() {
     // Access once to force lazy initialization, avoiding initialization during search
-    localNetwork = &network[numaAccessToken];
+    localNetwork = &network.nearest(numaAccessToken, true);
 }
 
 void Search::Worker::start_searching() {
@@ -486,6 +486,9 @@ bool Search::Worker::iterative_deepening() {
            && !(limits.depth && mainThread && rootDepth >= limits.depth))
     {
         rootDepth++;
+
+        // The OS may have moved a thread that is not bound to another node
+        localNetwork = &network.nearest(numaAccessToken, false);
 
         // Do not tune these values. They are not intended for playing strength.
         int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
