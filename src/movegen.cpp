@@ -63,19 +63,35 @@ inline Move* splat_moves(Move* moveList, Square from, Bitboard to_bb) {
 
 #else
 
+// Hardly ever more than one capture to a side, so there is no jump for the first one
 template<Direction offset>
 inline Move* splat_pawn_moves(Move* moveList, Bitboard to_bb) {
-    while (to_bb)
+    do
     {
-        Square to   = pop_lsb(to_bb);
-        *moveList++ = Move(to - offset, to);
-    }
+        const Square to = lsb(to_bb | square_bb(SQ_H8));
+
+        *moveList = Move(to - offset, to);
+        moveList += bool(to_bb);
+        to_bb &= to_bb - 1;
+    } while (to_bb);
+
     return moveList;
 }
 
+// Two moves at a time without a jump, as most pieces have no more than two and nobody can foretell
+// how many. What is written after the last one will be written over.
 inline Move* splat_moves(Move* moveList, Square from, Bitboard to_bb) {
-    while (to_bb)
-        *moveList++ = Move(from, pop_lsb(to_bb));
+    do
+    {
+        const Bitboard others = to_bb & (to_bb - 1);
+
+        moveList[0] = Move(from, lsb(to_bb | square_bb(SQ_H8)));
+        moveList[1] = Move(from, lsb(others | square_bb(SQ_H8)));
+        moveList += bool(to_bb) + bool(others);
+
+        to_bb = others & (others - 1);
+    } while (to_bb);
+
     return moveList;
 }
 
