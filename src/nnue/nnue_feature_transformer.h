@@ -26,6 +26,7 @@
 #include <cstring>
 #include <iosfwd>
 #include <iterator>
+#include <vector>
 
 #include "../position.h"
 #include "../types.h"
@@ -84,13 +85,11 @@ class FeatureTransformer {
     static constexpr IndexType ThreatAndPpDimensions = ThreatInputDimensions + PairInputDimensions;
     static constexpr IndexType InputDimensions       = PsqDimensions + ThreatAndPpDimensions;
     static constexpr IndexType OutputDimensions      = HalfDimensions;
-    static constexpr IndexType ThreatWeightSize      = ThreatInputDimensions * HalfDimensions;
-    static constexpr IndexType PairWeightSize        = PairInputDimensions * HalfDimensions;
-    static constexpr IndexType ThreatAndPpWeightSize = ThreatAndPpDimensions * HalfDimensions;
+    static constexpr IndexType ThreatAndPpRows = ThreatInputDimensions + PairFeatureSet::RowCount;
 
     using BiasesArray            = std::array<BiasType, HalfDimensions>;
     using WeightArray            = std::array<WeightType, HalfDimensions * PsqDimensions>;
-    using ThreatAndPpWeightArray = std::array<ThreatWeightType, ThreatAndPpWeightSize>;
+    using ThreatAndPpWeightArray = std::array<ThreatWeightType, ThreatAndPpRows * HalfDimensions>;
 
     // Size of forward propagation buffer
     static constexpr usize BufferSize = OutputDimensions * sizeof(OutputType);
@@ -158,15 +157,35 @@ class FeatureTransformer {
 #endif
     }
 
-    ThreatWeightType* threatWeightData() { return threatAndPpWeights.data(); }
-    ThreatWeightType* pawnPairWeightData() { return threatWeightData() + ThreatWeightSize; }
+    // Reads the weights of one kind of features and puts every row where it belongs
+    template<typename FeatureSet>
+    static void read_rows(std::istream& stream, ThreatWeightType* rows) {
+        const auto  features = FeatureSet::features_of_rows();
+        const usize count    = features.size();
+
+        std::vector<usize> rowOf(FeatureSet::Dimensions, count);
+        for (usize row = count; row-- > 0;)
+            rowOf[features[row]] = row;
+
+        // Some features have several rows, others none
+        std::array<ThreatWeightType, HalfDimensions> unused;
+        for (const usize row : rowOf)
+            read_little_endian(stream, row < count ? &rows[row * HalfDimensions] : unused.data(),
+                               HalfDimensions);
+
+        for (usize row = 0; row < count; ++row)
+            if (rowOf[features[row]] != row)
+                std::copy_n(&rows[rowOf[features[row]] * HalfDimensions], HalfDimensions,
+                            &rows[row * HalfDimensions]);
+    }
 
     // Read network parameters
     bool read_parameters(std::istream& stream) {
         read_little_endian(stream, biases.data(), HalfDimensions);
 
-        read_little_endian(stream, threatWeightData(), ThreatWeightSize);
-        read_little_endian(stream, pawnPairWeightData(), PairWeightSize);
+        read_rows<ThreatFeatureSet>(stream, threatAndPpWeights.data());
+        read_rows<PairFeatureSet>(stream, threatAndPpWeights.data()
+                                            + usize(ThreatInputDimensions) * HalfDimensions);
 
         read_little_endian(stream, weights.data(), weights.size());
 
@@ -404,11 +423,13 @@ class FeatureTransformer {
     alignas(CacheLineSize) BiasesArray biases;
     alignas(CacheLineSize) WeightArray weights;
 
-    // Threats and pawn-pair features are concatenated into one array to allow for a single index to address either.
-    // The first pawn-pair feature is at index ThreatFeatureSet::Dimensions.
+    // Rows of threats and pawn pairs are concatenated into one array to allow for a single index
+    // to address either. The first row of a pawn pair is at index ThreatFeatureSet::Dimensions.
+    // Blocks of four rows are aligned for RowLists::turn().
     static_assert(PairFeatureSet::IndexBase == ThreatFeatureSet::Dimensions);
+    static_assert(ThreatFeatureSet::Dimensions % 4 == 0);
 
-    alignas(CacheLineSize) ThreatAndPpWeightArray threatAndPpWeights;
+    alignas(4 * HalfDimensions) ThreatAndPpWeightArray threatAndPpWeights;
 };
 
 }  // namespace Stockfish::Eval::NNUE
