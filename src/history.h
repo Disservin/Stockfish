@@ -177,7 +177,7 @@ using UnifiedCorrectionHistory =
   DynStats<CorrectionBundle<i16, CORRECTION_HISTORY_LIMIT>, CORRHIST_BASE_SIZE>;
 
 // PieceToCorrectionHistory is addressed by a move's [piece][to]
-using PieceToCorrectionHistory = Stats<i16, CORRECTION_HISTORY_LIMIT, PIECE_NB, SQUARE_NB>;
+using PieceToCorrectionHistory = AtomicStats<i16, CORRECTION_HISTORY_LIMIT, PIECE_NB, SQUARE_NB>;
 
 // ContinuationCorrectionHistory is the combined correction history of a given pair of moves
 using ContinuationCorrectionHistory = MultiArray<PieceToCorrectionHistory, PIECE_NB, SQUARE_NB>;
@@ -185,7 +185,8 @@ using ContinuationCorrectionHistory = MultiArray<PieceToCorrectionHistory, PIECE
 using TTMoveHistory = StatsEntry<i16, 8192>;
 
 struct ContinuationHistoryBlock {
-    ContinuationHistory table[2][2];
+    ContinuationHistory           table[2][2];
+    ContinuationCorrectionHistory corrections;
 };
 
 // Set of histories shared between groups of threads. To avoid excessive
@@ -203,6 +204,7 @@ struct SharedHistories {
     }
 
     auto& continuationHistory() { return continuationHistoryBlock->table; }
+    auto& continuationCorrectionHistory() { return continuationHistoryBlock->corrections; }
 
     usize get_size() const { return sizeMinus1 + 1; }
 

@@ -330,6 +330,7 @@ Search::Worker::Worker(SharedState&                   sharedState,
     // Unpack the SharedState struct into member variables
     sharedHistory(sharedState.sharedHistories.at(token.get_numa_index())),
     continuationHistory(sharedHistory.continuationHistory()),
+    continuationCorrectionHistory(sharedHistory.continuationCorrectionHistory()),
     threads(sharedState.threads),
     tt(sharedState.tt),
     network(sharedState.network),
@@ -838,22 +839,24 @@ void Search::Worker::clear() {
     captureHistory.fill(-731);
 
     // Each thread clears its part of the dynamically-sized shared histories.
-    // The constant-size continuation history is initialized by thread 0 of each NUMA node.
+    // The constant-size continuation histories are initialized by thread 0 of each NUMA node.
     sharedHistory.correctionHistory.clear_range(-5, numaThreadIdx, numaTotal);
     sharedHistory.pawnHistory.clear_range(-1292, numaThreadIdx, numaTotal);
 
     if (numaThreadIdx == 0)
+    {
         for (bool inCheck : {false, true})
             for (StatsType c : {NoCaptures, Captures})
                 for (auto& to : continuationHistory[inCheck][c])
                     for (auto& h : to)
                         h.fill(-553);
 
-    ttMoveHistory = -40;
+        for (auto& to : continuationCorrectionHistory)
+            for (auto& h : to)
+                h.fill(5);
+    }
 
-    for (auto& to : continuationCorrectionHistory)
-        for (auto& h : to)
-            h.fill(5);
+    ttMoveHistory = -40;
 
     refreshTable.clear(network[numaAccessToken]);
     accumulatorStack.clear();
