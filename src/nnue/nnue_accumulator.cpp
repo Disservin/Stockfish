@@ -53,6 +53,23 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
                                          AccumulatorState&       target_state,
                                          const AccumulatorState& computed);
 
+bool taken_at_once(const Dirties& first, Dirties& second);
+
+void update_accumulator_by_two(Color                     perspective,
+                               const FeatureTransformer& featureTransformer,
+                               const Square              ksq,
+                               int                       psqBlock,
+                               AccumulatorState&         target_state,
+                               const AccumulatorState&   between,
+                               const AccumulatorState&   computed);
+
+void update_accumulator_by_two_both(const FeatureTransformer& featureTransformer,
+                                    const Square (&ksq)[COLOR_NB],
+                                    const int (&psqBlock)[COLOR_NB],
+                                    AccumulatorState&       target_state,
+                                    const AccumulatorState& between,
+                                    const AccumulatorState& computed);
+
 void update_accumulator_refresh_cache(Color                     perspective,
                                       const FeatureTransformer& featureTransformer,
                                       const Position&           pos,
@@ -190,8 +207,17 @@ void AccumulatorStack::forward_update_incremental(Color                     pers
     for (usize next = begin + 1; next < end; next++)
     {
         ensure_dirty_threats(accumulators[next]);
-        update_accumulator_incremental(perspective, featureTransformer, ksq, psqBlock,
-                                       accumulators[next], accumulators[next - 1]);
+
+        if (next + 1 < end && taken_at_once(accumulators[next], accumulators[next + 1]))
+        {
+            update_accumulator_by_two(perspective, featureTransformer, ksq, psqBlock,
+                                      accumulators[next + 1], accumulators[next],
+                                      accumulators[next - 1]);
+            ++next;
+        }
+        else
+            update_accumulator_incremental(perspective, featureTransformer, ksq, psqBlock,
+                                           accumulators[next], accumulators[next - 1]);
     }
 }
 
@@ -244,8 +270,16 @@ void AccumulatorStack::forward_update_incremental_both(const Position&          
                                        accumulators[next], accumulators[next - 1]);
 
     for (usize next = shared_begin + 1; next < size; ++next)
-        update_accumulator_incremental_both(featureTransformer, ksq, psqBlock, accumulators[next],
-                                            accumulators[next - 1]);
+        if (next + 1 < size && taken_at_once(accumulators[next], accumulators[next + 1]))
+        {
+            update_accumulator_by_two_both(featureTransformer, ksq, psqBlock,
+                                           accumulators[next + 1], accumulators[next],
+                                           accumulators[next - 1]);
+            ++next;
+        }
+        else
+            update_accumulator_incremental_both(featureTransformer, ksq, psqBlock,
+                                                accumulators[next], accumulators[next - 1]);
 
     assert(latest().computed(WHITE));
     assert(latest().computed(BLACK));
@@ -744,6 +778,154 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
     // The same threats and pawn pairs as the other side sees them
     lists[1].list_turned(lists[0], removed, added, OrientTBL[ksq[WHITE]] == OrientTBL[ksq[BLACK]]);
     *lists[1].added = *lists[1].removed;  // one more is fetched if their number is odd
+
+    update_accumulator(computed.accumulation[first].data(), target_state.accumulation[first].data(),
+                       lists[0], &lists[1]);
+    update_accumulator(computed.accumulation[second].data(),
+                       target_state.accumulation[second].data(), lists[1]);
+    target_state.set_computed(first);
+    target_state.set_computed(second);
+}
+
+// Whether the second move takes the piece that was moved by the first. All that came with this piece
+// on its new square goes with it again, and the accumulation in between is seldom asked for later
+// on (it is made then), so both moves are one update.
+bool taken_at_once(const Dirties& first, Dirties& second) {
+    if (first.dirtyPiece.to == SQ_NONE || first.dirtyPiece.to != second.dirtyPiece.remove_sq)
+        return false;
+
+    ensure_dirty_threats(second);
+
+    // Room for both lists and for the whole vectors that are stored
+#ifdef USE_AVX512ICL
+    return first.dirtyThreats.count + second.dirtyThreats.count <= 64;
+#else
+    return first.dirtyThreats.list.size() + second.dirtyThreats.list.size() <= 80;
+#endif
+}
+
+// All that two such moves change
+struct TwoMoves {
+    DirtyPiece     first, second;
+    DirtyPawnPairs pawnPairs;
+    DirtyThreats   threats;
+
+    TwoMoves(const Dirties& one, const Dirties& two) :
+        first(one.dirtyPiece),
+        second(two.dirtyPiece) {
+        const Piece  pc = first.pc;
+        const Square to = first.to;
+
+        first.to         = SQ_NONE;
+        second.remove_sq = SQ_NONE;
+
+        for (Color c : {WHITE, BLACK})
+        {
+            pawnPairs.before[c] = one.dirtyPawnPairs.before[c];
+            pawnPairs.after[c]  = two.dirtyPawnPairs.after[c];
+        }
+
+        // Neither the threats of the piece on its new square nor those against it
+#ifdef USE_AVX512ICL
+        int        n      = 0;
+        const auto append = [&](const DirtyThreats& list, int begin, int end) {
+            const __m512i from   = _mm512_loadu_si512(list.from.data() + begin);
+            const __m512i dest   = _mm512_loadu_si512(list.to.data() + begin);
+            const __m512i pieces = _mm512_loadu_si512(list.pieces.data() + begin);
+
+            // The bits in which square or piece are others
+            const auto other = [&](__m512i squares, int shift) {
+                return _mm512_ternarylogic_epi32(
+                  _mm512_xor_si512(squares, _mm512_set1_epi8(char(to))),
+                  _mm512_xor_si512(pieces, _mm512_set1_epi8(char(pc << shift))),
+                  _mm512_set1_epi8(char(0xF << shift)), 0xF8);  // a | (b & c)
+            };
+            const __mmask64 all  = _bzhi_u64(~u64(0), end - begin);
+            const __mmask64 left = _mm512_mask_test_epi8_mask(all, other(from, 4), other(from, 4))
+                                 & _mm512_mask_test_epi8_mask(all, other(dest, 0), other(dest, 0));
+
+            _mm512_storeu_si512(threats.from.data() + n, _mm512_maskz_compress_epi8(left, from));
+            _mm512_storeu_si512(threats.to.data() + n, _mm512_maskz_compress_epi8(left, dest));
+            _mm512_storeu_si512(threats.pieces.data() + n,
+                                _mm512_maskz_compress_epi8(left, pieces));
+            n += popcount(left);
+        };
+        append(one.dirtyThreats, 0, one.dirtyThreats.removed);
+        append(two.dirtyThreats, 0, two.dirtyThreats.removed);
+        threats.removed = n;
+        append(one.dirtyThreats, one.dirtyThreats.removed, one.dirtyThreats.count);
+        append(two.dirtyThreats, two.dirtyThreats.removed, two.dirtyThreats.count);
+        threats.count = n;
+        assert(n <= 64);
+#else
+        const auto raw = [](Piece attacker, Piece victim, Square from, Square dest) {
+            return DirtyThreat(attacker, victim, from, dest, false).raw();
+        };
+        const u32 attacks     = raw(pc, NO_PIECE, to, SQ_A1);
+        const u32 attacked    = raw(NO_PIECE, pc, SQ_A1, to);
+        const u32 anyAttacks  = raw(Piece(15), NO_PIECE, SQ_H8, SQ_A1);
+        const u32 anyAttacked = raw(NO_PIECE, Piece(15), SQ_A1, SQ_H8);
+
+        for (const auto* list : {&one.dirtyThreats.list, &two.dirtyThreats.list})
+            for (const auto& threat : *list)
+                threats.list.push_back_if(threat, (threat.raw() & anyAttacks) != attacks
+                                                    && (threat.raw() & anyAttacked) != attacked);
+#endif
+    }
+
+    void list_rows_of_pieces(Color        perspective,
+                             const Square ksq,
+                             const i8*    weights,
+                             RowLists&    lists) const {
+        PSQFeatureSet::list_changed_rows(perspective, ksq, first, weights, lists, false);
+        PSQFeatureSet::list_changed_rows(perspective, ksq, second, weights, lists, false);
+    }
+
+    void
+    list_other_rows(Color perspective, const Square ksq, const i8* weights, RowLists& lists) const {
+        ThreatFeatureSet::list_changed_rows(perspective, ksq, threats, weights, lists, false);
+        PairFeatureSet::list_changed_rows(perspective, ksq, pawnPairs, weights, lists, false);
+    }
+};
+
+// Functions of their own, so that the many updates of a single move pay nothing for these
+sf_never_inline void update_accumulator_by_two(Color                     perspective,
+                                               const FeatureTransformer& featureTransformer,
+                                               const Square              ksq,
+                                               int                       psqBlock,
+                                               AccumulatorState&         target_state,
+                                               const AccumulatorState&   between,
+                                               const AccumulatorState&   computed) {
+    const TwoMoves moves(between, target_state);
+    RowLists       lists;
+
+    moves.list_rows_of_pieces(perspective, ksq, featureTransformer.psq_weights(psqBlock), lists);
+    moves.list_other_rows(perspective, ksq, &featureTransformer.threatAndPpWeights[0], lists);
+    update_accumulator(computed.accumulation[perspective].data(),
+                       target_state.accumulation[perspective].data(), lists);
+    target_state.set_computed(perspective);
+}
+
+sf_never_inline void update_accumulator_by_two_both(const FeatureTransformer& featureTransformer,
+                                                    const Square (&ksq)[COLOR_NB],
+                                                    const int (&psqBlock)[COLOR_NB],
+                                                    AccumulatorState&       target_state,
+                                                    const AccumulatorState& between,
+                                                    const AccumulatorState& computed) {
+    const TwoMoves moves(between, target_state);
+    const Color    first  = color_of(target_state.dirtyPiece.pc);
+    const Color    second = ~first;
+    RowLists       lists[2];
+
+    // In the same order as for a single move
+    for (const Color c : {first, second})
+        moves.list_rows_of_pieces(c, ksq[c], featureTransformer.psq_weights(psqBlock[c]),
+                                  lists[c == second]);
+
+    const auto removed = lists[0].removed, added = lists[0].added;
+    moves.list_other_rows(first, ksq[first], &featureTransformer.threatAndPpWeights[0], lists[0]);
+    lists[1].list_turned(lists[0], removed, added, OrientTBL[ksq[WHITE]] == OrientTBL[ksq[BLACK]]);
+    *lists[1].added = *lists[1].removed;
 
     update_accumulator(computed.accumulation[first].data(), target_state.accumulation[first].data(),
                        lists[0], &lists[1]);
