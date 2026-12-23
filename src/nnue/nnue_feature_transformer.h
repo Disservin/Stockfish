@@ -234,6 +234,13 @@ class FeatureTransformer {
         static_assert((HalfDimensions / 2) % OutputChunkSize == 0);
         constexpr IndexType NumOutputChunks = HalfDimensions / 2 / OutputChunkSize;
 
+    #if (USE_NEON >= 8)
+        constexpr IndexType Step = 8;  // vectors of outputs that are made at a time
+    #else
+        constexpr IndexType Step = 2;
+    #endif
+        static_assert(NumOutputChunks % Step == 0);
+
         [[maybe_unused]] const vec_t   Zero  = vec_zero();
         [[maybe_unused]] const vec_t   FtMax = vec_set_16(FtMaxVal);
         [[maybe_unused]] constexpr int shift = 7;
@@ -287,8 +294,8 @@ class FeatureTransformer {
                 // of them, which they multiply and add again for every vector
                 asm("" : "+r"(in0), "+r"(in1), "+r"(out));
     #endif
-                vec_t packed[2];
-                UNROLLED_FOR (IndexType k = 0; k < 2; ++k)
+                vec_t packed[Step];
+                UNROLLED_FOR (IndexType k = 0; k < Step; ++k)
                 {
                     static_assert(FtMaxVal == 255);
 
@@ -338,10 +345,14 @@ class FeatureTransformer {
                     packed[k] = out[k] = result;
                 }
 
+    #if (USE_NEON >= 8)
+                cursor.record8(packed);
+    #else
                 cursor.record2(packed[0], packed[1]);
-                in0 += 4;
-                in1 += 4;
-                out += 2;
+    #endif
+                in0 += 2 * Step;
+                in1 += 2 * Step;
+                out += Step;
             } while (out < end);
         }
 

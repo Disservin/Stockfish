@@ -381,11 +381,23 @@ class AffineTransform {
             vec_t               sum0      = vec_setzero();
             const auto          row0      = reinterpret_cast<const vec_t*>(&weights[0]);
 
+    #if defined(USE_NEON_DOTPROD)
+            // Two sums, as Apple silicon has to wait for one before it can add to it
+            vec_t sum1 = vec_setzero();
+            static_assert(NumChunks % 2 == 0);
+            for (int j = 0; j < int(NumChunks); j += 2)
+            {
+                vec_add_dpbusd_32(sum0, inputVector[j], row0[j]);
+                vec_add_dpbusd_32(sum1, inputVector[j + 1], row0[j + 1]);
+            }
+            sum0 = vaddq_s32(sum0, sum1);
+    #else
             for (int j = 0; j < int(NumChunks); ++j)
             {
                 const vec_t in = inputVector[j];
                 vec_add_dpbusd_32(sum0, in, row0[j]);
             }
+    #endif
             output[0] = vec_hadd(sum0, biases[0]);
 
     #undef vec_setzero

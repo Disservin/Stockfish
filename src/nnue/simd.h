@@ -46,6 +46,7 @@
 
 #endif
 
+#include "../memory.h"
 #include "../types.h"
 #include "nnue_common.h"
 
@@ -428,6 +429,26 @@ static_assert(MaxChunkSize == sizeof(vec_t), "MaxChunkSize must equal one vector
 dotprod_m128_add_dpbusd_epi32(int32x4_t& acc, int8x16_t a, int8x16_t b) {
 
     acc = vdotq_s32(acc, a, b);
+}
+
+// Loads four bytes for a dot product with an element. Spreading them over the vector would keep one
+// of the vector units busy as well, on most cores of ARM. Clang does it all the same if it knows
+// what is loaded, and GCC inserts them into a vector of zeros.
+[[maybe_unused]] static int8x16_t dotprod_m128_load_32(const u8* bytes) {
+
+    #ifdef __GNUC__
+    int8x16_t in;
+    asm("ldr %s0, %1" : "=w"(in) : "m"(*reinterpret_cast<const u8(*)[4]>(bytes)));
+    return in;
+    #else
+    return vreinterpretq_s8_u32(vdupq_n_u32(load_as<u32>(bytes)));
+    #endif
+}
+
+[[maybe_unused]] static void
+dotprod_m128_add_element_epi32(int32x4_t& acc, int8x16_t a, int8x16_t b) {
+
+    acc = vdotq_laneq_s32(acc, b, a, 0);
 }
 #endif
 
