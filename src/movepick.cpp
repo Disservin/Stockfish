@@ -236,12 +236,13 @@ std::array<const char*, 6> MovePicker::history_rows(Piece pc) const {
 }
 
 // The scores of the quiet moves need these rows for every type of piece we have, all at once,
-// and most of them have to come from far away.
-void MovePicker::prefetch_history_rows() const {
+// and most of them have to come from far away. Always inline, because GCC 12 and 13 drop every
+// call of a function that does nothing but prefetch.
+sf_always_inline void MovePicker::prefetch_history_rows() const {
 
     const Color us = pos.side_to_move();
 
-    for (PieceType pt = PAWN; pt <= KING; ++pt)
+    ROLLED_FOR (PieceType pt = PAWN; pt <= KING; ++pt)
         if (pos.pieces(us, pt))
             for (const char* row : history_rows(make_piece(us, pt)))
             {
