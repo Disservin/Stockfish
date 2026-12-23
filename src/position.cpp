@@ -1606,11 +1606,11 @@ void Position::update_piece_threats(Piece               pc,
     const Bitboard  sliders = (pieces(BISHOP, QUEEN) & bAttacks) | (pieces(ROOK, QUEEN) & rAttacks);
 
     auto process_sliders = [&](bool addDirectAttacks) {
-        const Bitboard noRaysContainingBB = [&] {
+        const Bitboard otherEnd = [&] {
             if constexpr (std::is_same_v<NoRaysContaining, std::nullptr_t>)
-                return -1;
+                return Bitboard(0);
             else
-                return s | noRaysContaining;
+                return square_bb(noRaysContaining);
         }();
 
         Bitboard b = sliders;
@@ -1619,11 +1619,14 @@ void Position::update_piece_threats(Piece               pc,
             Square sliderSq = pop_lsb(b);
             Piece  slider   = piece_on(sliderSq);
 
-            const Bitboard ray        = ray_pass_bb(sliderSq, s);
-            const Bitboard discovered = ray & sliderAttacks & occupiedNoK;
+            // On their line, the first pieces seen from s are the slider and what it attacks
+            // through s. Along the line of the move itself nothing changes: its way is empty,
+            // so its other end is never the square of the slider or one behind it.
+            const Bitboard line       = line_through_bb(s, sliderSq);
+            const Bitboard discovered = (line & sliderAttacks & occupiedNoK) ^ sliderSq;
 
             assert(!more_than_one(discovered));
-            if (discovered && (ray & noRaysContainingBB) != noRaysContainingBB)
+            if (discovered && !(line & otherEnd))
             {
                 const Square threatenedSq = lsb(discovered);
                 const Piece  threatenedPc = piece_on(threatenedSq);
