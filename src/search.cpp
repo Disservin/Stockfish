@@ -1751,14 +1751,25 @@ moves_loop:  // When in check, search starts here
         // multipliers larger than 900
         const int scaledBonus = std::min(148 * depth - 83, 1217) * bonusScale;
 
-        update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq,
-                                      divide<16384>(scaledBonus * 286));
+        // Without a bonus only the entry with the constant of its own changes. The others stay as
+        // they are, and what is not written stays in the caches of the other threads.
+        if (!scaledBonus)
+        {
+            if ((ss - 2)->currentMove.is_ok())
+                (*(ss - 2)->continuationHistory)[pos.piece_on(prevSq)][prevSq] << 73;
+        }
+        else
+        {
+            update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq,
+                                          divide<16384>(scaledBonus * 286));
 
-        mainHistory[~us][(ss - 1)->currentMove.raw()] << divide<32768>(scaledBonus * 212);
+            mainHistory[~us][(ss - 1)->currentMove.raw()] << divide<32768>(scaledBonus * 212);
 
-        if (type_of(pos.piece_on(prevSq)) != PAWN && (ss - 1)->currentMove.type_of() != PROMOTION)
-            sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq]
-              << divide<8192>(scaledBonus * 329);
+            if (type_of(pos.piece_on(prevSq)) != PAWN
+                && (ss - 1)->currentMove.type_of() != PROMOTION)
+                sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq]
+                  << divide<8192>(scaledBonus * 329);
+        }
     }
 
     // Bonus for the prior capture that caused the fail low
