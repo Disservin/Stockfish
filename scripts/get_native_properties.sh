@@ -53,6 +53,20 @@ get_flags() {
 	flags=$(normalize_ws "$flags")
 }
 
+# The /proc/cpuinfo of Cygwin and MSYS2 names the newer features for Intel CPUs only, although
+# AMD Zen 4 and Zen 5 have them too. The compiler reads them from the CPU itself.
+add_compiler_flags() {
+	for cxx in g++ clang++; do
+		macros=$($cxx -march=native -dM -E -x c++ - </dev/null 2>/dev/null) && break
+	done
+	for f in avx512vbmi avx512vbmi2 avx512vpopcntdq avx512bitalg avx512vnni vpclmulqdq gfni vaes; do
+		macro=$(printf '%s' "$f" | tr '[:lower:]' '[:upper:]')
+		case $macros in
+			*"#define __${macro}__ "*) flags="$flags $f" ;;
+		esac
+	done
+}
+
 # Populate $flags from the RISC-V isa string; split the single-letter
 # base (e.g., rv64imafdcv), and  keep multi-letter extensions.
 get_riscv_flags() {
@@ -364,6 +378,7 @@ case $uname_s in
 	CYGWIN*|MINGW*|MSYS*)
 		# Windows x86_64 (MSYS2/Cygwin/MinGW)
 		get_flags
+		add_compiler_flags
 		set_arch_x86_64
 		;;
 
