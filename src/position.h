@@ -237,7 +237,7 @@ class Position {
 
     StateInfo* st;
     int        gamePly;
-    u16        stateIdx;
+    u32        stateIdx;
     Color      sideToMove;
     bool       chess960;
     u8         pieceCount[PIECE_NB];

@@ -451,11 +451,11 @@ constexpr Direction pawn_push(Color c) { return c == WHITE ? NORTH : SOUTH; }
 constexpr Key make_key(u64 seed) { return seed * 6364136223846793005ULL + 1442695040888963407ULL; }
 
 
-enum MoveType : u16 {
+enum MoveType : u8 {
     NORMAL,
-    PROMOTION  = 1 << 14,
-    EN_PASSANT = 2 << 14,
-    CASTLING   = 3 << 14
+    PROMOTION,
+    EN_PASSANT,
+    CASTLING
 };
 
 // A move needs 16 bits to be stored
@@ -481,7 +481,7 @@ class Move {
 
     template<MoveType T>
     static constexpr Move make(Square from, Square to, PieceType pt = KNIGHT) {
-        return Move(T + ((pt - KNIGHT) << 12) + (from << 6) + to);
+        return Move((T << 14) + ((pt - KNIGHT) << 12) + (from << 6) + to);
     }
 
     constexpr Square from_sq() const {
@@ -494,7 +494,8 @@ class Move {
         return Square(data & 0x3F);
     }
 
-    constexpr MoveType type_of() const { return MoveType(data & (3 << 14)); }
+    // A small number: constants of 16 bits in an instruction stop the decoders of Intel CPUs
+    constexpr MoveType type_of() const { return MoveType(data >> 14); }
 
     constexpr PieceType promotion_type() const { return PieceType(((data >> 12) & 3) + KNIGHT); }
 
