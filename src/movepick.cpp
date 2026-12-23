@@ -187,8 +187,22 @@ alignas(64) constexpr auto LesserBits  = by_piece([](int pt) {
 struct QuietSums {
     static constexpr usize cell(PieceType pt, Square s) { return SQUARE_NB * usize(pt) + s; }
 
+    // One row is added after the other. On x86, GCC would load several values first, run out of
+    // registers and then read all six addresses from the stack again for every move.
     sf_always_inline int operator[](usize c) const {
-        return 2 * ph[c] + c0[c] + c1[c] + c2[c] + c3[c] + c5[c];
+        int        sum = 2 * ph[c];
+        const auto add = [&sum](int value) {
+            sum += value;
+    #if defined(__GNUC__) && defined(USE_SSE2)
+            asm("" : "+r"(sum));
+    #endif
+        };
+        add(c0[c]);
+        add(c1[c]);
+        add(c2[c]);
+        add(c3[c]);
+        add(c5[c]);
+        return sum;
     }
 
     const StatsEntry<i16, 8192, true>* ph;
@@ -265,12 +279,21 @@ std::array<const char*, 6> MovePicker::history_rows(Piece pc) const {
 sf_always_inline void MovePicker::prefetch_history_rows() const {
 
 #if !defined(USE_SSE2) || defined(USE_AVX2)
-    const Color us = pos.side_to_move();
+    #if defined(USE_AVX2) && !defined(USE_AVX512ICL)
+    // Only the rows of the last two moves: the others have been in use two plies before
+    constexpr int First = 1, Last = 2;
+    #else
+    constexpr int First = 0, Last = 5;
+    #endif
+
+    const Color us   = pos.side_to_move();
+    const auto  rows = history_rows(make_piece(us, NO_PIECE_TYPE));
 
     ROLLED_FOR (PieceType pt = PAWN; pt <= KING; ++pt)
         if (pos.pieces(us, pt))
-            for (const char* row : history_rows(make_piece(us, pt)))
+            UNROLLED_FOR (int k = First; k <= Last; ++k)
             {
+                const char* row = rows[k] + 2 * SQUARE_NB * pt;
                 prefetch(row);
                 prefetch(row + 64);
             }
@@ -535,20 +558,21 @@ sf_never_inline void MovePicker::generate_quiets() {
 
             const int first = int(n);
 
-            // What the piece brings along to a square, without and with a lesser piece attacking it,
-            // and its row of the main history for squares without and with an attack on them
-            const int  base    = standing(pt, from);
-            const int  start[] = {base, base - penalty};
-            const auto origin  = usize(Move(from, SQ_A1).raw());
-            const auto mainRow = &mainHist[origin];
+            // What the piece brings along to a square, without and with a lesser piece attacking it
+            const int base    = standing(pt, from);
+            const int start[] = {base, base - penalty};
+
+            // A move is its cell and a number that depends on the piece only
+            const usize origin = usize(Move(from, SQ_A1).raw()) - sums.cell(pt, SQ_A1);
 
             for (Bitboard b = targets; b; ++n)
             {
-                const Square to = pop_lsb(b);
-                const int    value =
-                  start[lesser >> to & 1] + sums[sums.cell(pt, to)] + 2 * mainRow[to];
+                const usize cell = sums.cell(pt, pop_lsb(b));
+                const usize m    = origin + cell;
+                const int   value =
+                  sums[cell] + 2 * mainHist[m] + start[lesser >> (cell % SQUARE_NB) & 1];
 
-                moves[n] = Move(u16(origin + to));
+                moves[n] = Move(u16(m));
                 keys[n]  = KeyScale * value - int(n);
                 best     = std::max(best, keys[n]);
             }
