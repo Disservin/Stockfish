@@ -2350,9 +2350,14 @@ void syzygy_extend_pv(const OptionsMap&         options,
             pos.undo_move(m);
         }
 
-        // Mate found
+        // Mate found, or a stalemate: the search can get there with drawing moves only,
+        // when a repetition takes the winning move from the other side
         if (legalMoves.empty())
+        {
+            if (!pos.checkers())
+                v = VALUE_DRAW;
             break;
+        }
 
         // Sort moves according to their above assigned rank.
         // This will break ties for moves with equal DTZ in rank_root_moves.
