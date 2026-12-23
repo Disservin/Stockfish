@@ -1303,219 +1303,262 @@ void Position::undo_move(Move m) {
 
 #ifdef USE_AVX512ICL
 
-template<bool PutPiece, bool Incoming>
-void write_multiple_dirties(
-  __m512i squares, __m512i pieces, u64 br, Piece pc, Square s, DirtyThreats* dts) {
-    static_assert(sizeof(DirtyThreat) == 4);
-
-    const int dt_count = popcount(br);
-    assert(dt_count <= 16);
-
-    const DirtyThreat dt_template = Incoming ? DirtyThreat{NO_PIECE, pc, Square(0), s, PutPiece}
-                                             : DirtyThreat{pc, NO_PIECE, s, Square(0), PutPiece};
-
-    const __m512i template_v = _mm512_set1_epi32(dt_template.raw());
-    auto*         write      = dts->list.make_space(dt_count);
-
-    // Extract the list of squares and upconvert to 32 bits. There are never more than 16
-    // incoming threats so this is sufficient.
-    __m512i threat_squares = _mm512_maskz_compress_epi8(br, squares);
-    threat_squares         = _mm512_cvtepi8_epi32(_mm512_castsi512_si128(threat_squares));
-
-    __m512i threat_pieces = _mm512_maskz_compress_epi8(br, pieces);
-    threat_pieces         = _mm512_cvtepi8_epi32(_mm512_castsi512_si128(threat_pieces));
-
-    // Shift the piece and square into place
-    threat_squares = _mm512_slli_epi32(threat_squares, Incoming ? DirtyThreat::PcSqOffset
-                                                                : DirtyThreat::ThreatenedSqOffset);
-    threat_pieces  = _mm512_slli_epi32(threat_pieces, Incoming ? DirtyThreat::PcOffset
-                                                               : DirtyThreat::ThreatenedPcOffset);
-
-    const __m512i dirties =
-      _mm512_ternarylogic_epi32(template_v, threat_squares, threat_pieces, 254 /* A | B | C */);
-    _mm512_storeu_si512(write, dirties);
-}
-
-template<bool PutPiece>
-void write_slider_dirties(
-  __m512i squares, __m512i pieces, u64 sliders, u64 victims, DirtyThreats* dts) {
-    static_assert(sizeof(DirtyThreat) == 4);
-
-    const int dt_count = popcount(victims);
-    assert(popcount(victims) == popcount(sliders) && dt_count <= 8);
-
-    const auto compress = [](u64 m, __m512i v) {
-        return _mm256_cvtepu8_epi32(_mm512_castsi512_si128(_mm512_maskz_compress_epi8(m, v)));
-    };
-    const auto flip = [](__m512i v) { return _mm512_shuffle_i64x2(v, v, 0b01001110); };
-
-    auto* write = dts->list.make_space(dt_count);
-
-    auto p1  = compress(sliders, pieces);
-    auto sq1 = compress(sliders, squares);
-    auto p2  = compress(victims, flip(pieces));
-    auto sq2 = compress(victims, flip(squares));
-
-    p1  = _mm256_slli_epi32(p1, DirtyThreat::PcOffset);
-    sq1 = _mm256_slli_epi32(sq1, DirtyThreat::PcSqOffset);
-    p2  = _mm256_slli_epi32(p2, DirtyThreat::ThreatenedPcOffset);
-    sq2 = _mm256_slli_epi32(sq2, DirtyThreat::ThreatenedSqOffset);
-
-    auto dirties = _mm256_or_si256(_mm256_or_si256(p1, sq1), _mm256_or_si256(p2, sq2));
-    if constexpr (!PutPiece)
-        dirties = _mm256_or_si256(dirties, _mm256_set1_epi32(0x80000000));
-    _mm256_storeu_si256((__m256i*) write, dirties);
-}
-
 namespace {
+
+// Puts lists of threats together in registers. Whatever is behind the last one is of no meaning.
+struct ThreatVectors {
+    __m512i from = _mm512_setzero_si512(), to = from, pieces = from;
+    int     count = 0;
+
+    ThreatVectors() = default;
+
+    // Those of the piece pc on s against the pieces on the marked squares
+    ThreatVectors(__m512i squares, __m512i board, u64 br, Piece pc, Square s) :
+        from(_mm512_set1_epi8(char(s))),
+        to(_mm512_maskz_compress_epi8(br, squares)),
+        pieces(outgoing(board, br, pc)),
+        count(popcount(br)) {}
+
+    void add_outgoing(__m512i squares, __m512i board, u64 br, Piece pc, Square s) {
+        const u64 rest = next(br);
+
+        from   = _mm512_mask_set1_epi8(from, rest, char(s));
+        to     = _mm512_mask_expand_epi8(to, rest, _mm512_maskz_compress_epi8(br, squares));
+        pieces = _mm512_mask_expand_epi8(pieces, rest, outgoing(board, br, pc));
+    }
+
+    // Those of the pieces on the marked squares against the piece pc on s
+    void add_incoming(__m512i squares, __m512i board, u64 br, Piece pc, Square s) {
+        const u64     rest      = next(br);
+        const __m512i attackers = _mm512_slli_epi16(_mm512_maskz_compress_epi8(br, board), 4);
+
+        from   = _mm512_mask_expand_epi8(from, rest, _mm512_maskz_compress_epi8(br, squares));
+        to     = _mm512_mask_set1_epi8(to, rest, char(s));
+        pieces = _mm512_mask_expand_epi8(pieces, rest,
+                                         _mm512_or_si512(attackers, _mm512_set1_epi8(char(pc))));
+    }
+
+    // Those of sliders through the square in the middle against the pieces behind it
+    void add_sliders(__m512i squares, __m512i board, u64 sliders, u64 victims) {
+        assert(popcount(victims) == popcount(sliders) && popcount(victims) <= 8);
+
+        const auto    flip      = [](__m512i v) { return _mm512_shuffle_i64x2(v, v, 0b01001110); };
+        const u64     rest      = next(sliders);
+        const __m512i attackers = _mm512_slli_epi16(_mm512_maskz_compress_epi8(sliders, board), 4);
+
+        from = _mm512_mask_expand_epi8(from, rest, _mm512_maskz_compress_epi8(sliders, squares));
+        to = _mm512_mask_expand_epi8(to, rest, _mm512_maskz_compress_epi8(victims, flip(squares)));
+        pieces = _mm512_mask_expand_epi8(
+          pieces, rest,
+          _mm512_or_si512(attackers, _mm512_maskz_compress_epi8(victims, flip(board))));
+    }
+
+   private:
+    static __m512i outgoing(__m512i board, u64 br, Piece pc) {
+        return _mm512_or_si512(_mm512_maskz_compress_epi8(br, board),
+                               _mm512_set1_epi8(char(pc << 4)));
+    }
+
+    // All places behind the last threat
+    u64 next(u64 br) {
+        assert(count < 64);
+        const u64 rest = ~u64(0) << count;
+        count += popcount(br);
+        return rest;
+    }
+};
 
 __m512i with_piece(__m512i board, Square s, Piece pc) {
     return _mm512_mask_blend_epi8(square_bb(s), board, _mm512_set1_epi8(pc));
 }
 
-// The piece pc on s appears or disappears, with everything else as on the board
-template<bool PutPiece>
-void dirty_threats_on_put(__m512i board, Piece pc, Square s, DirtyThreats* const dts) {
-    using namespace Geometry;
+// The board as seen from a square
+struct View {
+    __m512i squares, pieces, pbit;
+    u64     closest;
 
-    const auto squares = rayspace_permutation_for(s);
-    const auto pieces  = permute_board(squares, board);
-    const auto pbit    = convert_pieces_to_pbit(squares, pieces);
-    const u64  closest = find_closest(pbit);
+    View(__m512i board, Square s) {
+        using namespace Geometry;
 
-    if (type_of(pc) != KING)
-    {
-        const u64 outgoing = outgoing_threats(pc, pbit, closest);
-        const u64 incoming = incoming_threats(pc, pbit, closest);
-
-        write_multiple_dirties<PutPiece, false>(squares, pieces, outgoing, pc, s, dts);
-        write_multiple_dirties<PutPiece, true>(squares, pieces, incoming, pc, s, dts);
+        squares = rayspace_permutation_for(s);
+        pieces  = permute_board(squares, board);
+        pbit    = convert_pieces_to_pbit(squares, pieces);
+        closest = find_closest(pbit);
     }
 
-    const u64 victims     = ray_flip(closest & non_king(pbit) & 0xFEFEFEFEFEFEFEFE);
-    const u64 sliders     = find_sliders(pbit, closest);
-    const u64 discoveries = ray_fill(victims) & ray_fill(sliders);
-
-    write_slider_dirties<PutPiece>(squares, pieces, sliders & discoveries, victims & discoveries,
-                                   dts);
-}
-
-// The piece pc goes from one square to an empty one
-void dirty_threats_on_move(
-  __m512i src_board, __m512i dst_board, Piece pc, Square from, Square to, DirtyThreats* const dts) {
-    using namespace Geometry;
-
-    const auto src_squares     = rayspace_permutation_for(from);
-    const auto dst_squares     = rayspace_permutation_for(to);
-    const auto src_pieces      = permute_board(src_squares, src_board);
-    const auto dst_pieces      = permute_board(dst_squares, dst_board);
-    const auto src_pbit        = convert_pieces_to_pbit(src_squares, src_pieces);
-    const auto dst_pbit        = convert_pieces_to_pbit(dst_squares, dst_pieces);
-    const u64  src_closest     = find_closest(src_pbit);
-    const u64  dst_closest     = find_closest(dst_pbit);
-    const u64  src_closest2    = src_closest & exclusion_mask(src_squares, to);
-    const u64  dst_closest2    = dst_closest & exclusion_mask(dst_squares, from);
-    const u64  src_victims     = ray_flip(src_closest2 & non_king(src_pbit) & 0xFEFEFEFEFEFEFEFE);
-    const u64  dst_victims     = ray_flip(dst_closest2 & non_king(dst_pbit) & 0xFEFEFEFEFEFEFEFE);
-    const u64  src_sliders     = find_sliders(src_pbit, src_closest2);
-    const u64  dst_sliders     = find_sliders(dst_pbit, dst_closest2);
-    const u64  src_discoveries = ray_fill(src_victims) & ray_fill(src_sliders);
-    const u64  dst_discoveries = ray_fill(dst_victims) & ray_fill(dst_sliders);
-
-    if (type_of(pc) != KING)
-    {
-        const u64 src_outgoing = outgoing_threats(pc, src_pbit, src_closest);
-        const u64 dst_outgoing = outgoing_threats(pc, dst_pbit, dst_closest);
-        const u64 src_incoming = incoming_threats(pc, src_pbit, src_closest);
-        const u64 dst_incoming = incoming_threats(pc, dst_pbit, dst_closest);
-
-        write_multiple_dirties<false, false>(src_squares, src_pieces, src_outgoing, pc, from, dts);
-        write_multiple_dirties<false, true>(src_squares, src_pieces, src_incoming, pc, from, dts);
-        write_multiple_dirties<true, false>(dst_squares, dst_pieces, dst_outgoing, pc, to, dts);
-        write_multiple_dirties<true, true>(dst_squares, dst_pieces, dst_incoming, pc, to, dts);
+    // None for kings
+    u64 outgoing(Piece pc, u64 mask = ~u64(0)) const {
+        return Geometry::outgoing_threats(pc, pbit, closest & mask);
+    }
+    u64 incoming(Piece pc, u64 mask = ~u64(0)) const {
+        return Geometry::incoming_threats(pc, pbit, closest & mask);
     }
 
-    write_slider_dirties<false>(src_squares, src_pieces, src_sliders & src_discoveries,
-                                src_victims & src_discoveries, dts);
-    write_slider_dirties<true>(dst_squares, dst_pieces, dst_sliders & dst_discoveries,
-                               dst_victims & dst_discoveries, dts);
-}
+    // Sliders and their victims on the other side of the square
+    std::pair<u64, u64> discoveries(u64 mask = ~u64(0)) const {
+        using namespace Geometry;
 
-// The piece on s turns into another one
-void dirty_threats_on_mutate(
-  __m512i board, Piece oldPc, Piece pc, Square s, DirtyThreats* const dts) {
-    using namespace Geometry;
+        const u64 seen        = closest & mask;
+        const u64 victims     = ray_flip(seen & non_king(pbit) & 0xFEFEFEFEFEFEFEFE);
+        const u64 sliders     = find_sliders(pbit, seen);
+        const u64 discoveries = ray_fill(victims) & ray_fill(sliders);
 
-    const auto squares = rayspace_permutation_for(s);
-    const auto pieces  = permute_board(squares, board);
-    const auto pbit    = convert_pieces_to_pbit(squares, pieces);
-    const u64  closest = find_closest(pbit);
+        return {sliders & discoveries, victims & discoveries};
+    }
+};
 
-    const u64 old_outgoing = outgoing_threats(oldPc, pbit, closest);
-    const u64 old_incoming = incoming_threats(oldPc, pbit, closest);
-    const u64 new_outgoing = outgoing_threats(pc, pbit, closest);
-    const u64 new_incoming = incoming_threats(pc, pbit, closest);
+// The general form for the rare kinds of moves, in the steps in which the move changes the board
+struct ThreatSteps {
+    ValueList<std::array<u8, 3>, DirtyThreats::MaxSize> lists[2];
 
-    write_multiple_dirties<false, false>(squares, pieces, old_outgoing, oldPc, s, dts);
-    write_multiple_dirties<false, true>(squares, pieces, old_incoming, oldPc, s, dts);
-    write_multiple_dirties<true, false>(squares, pieces, new_outgoing, pc, s, dts);
-    write_multiple_dirties<true, true>(squares, pieces, new_incoming, pc, s, dts);
+    void append(const ThreatVectors& v, bool add) {
+        alignas(64) std::array<u8, 64> from, to, pieces;
+        _mm512_store_si512(from.data(), v.from);
+        _mm512_store_si512(to.data(), v.to);
+        _mm512_store_si512(pieces.data(), v.pieces);
+        for (int i = 0; i < v.count; ++i)
+            lists[add].push_back({from[i], to[i], pieces[i]});
+    }
+
+    void change(const View& view, Piece pc, Square s, bool add) {
+        ThreatVectors v(view.squares, view.pieces, view.outgoing(pc), pc, s);
+        v.add_incoming(view.squares, view.pieces, view.incoming(pc), pc, s);
+        append(v, add);
+    }
+
+    // The piece pc on s appears or disappears, with everything else as on the board
+    void put(__m512i board, Piece pc, Square s, bool add) {
+        const View view(board, s);
+        const auto [sliders, victims] = view.discoveries();
+        ThreatVectors v;
+        v.add_sliders(view.squares, view.pieces, sliders, victims);
+        change(view, pc, s, add);
+        append(v, !add);
+    }
+};
+
+sf_never_inline void
+compute_dirty_threats_in_steps(const DirtyPiece& dp, __m512i board, DirtyThreats& dts) {
+    const bool castling = dp.to != SQ_NONE && dp.add_sq != SQ_NONE;
+
+    ThreatSteps steps;
+
+    steps.put(board, dp.pc, dp.from, false);
+    board = with_piece(board, dp.from, NO_PIECE);
+
+    if (!castling && dp.remove_sq == (dp.to != SQ_NONE ? dp.to : dp.add_sq))
+    {
+        // A piece is captured and another one stands there at once
+        const View  view(board, dp.remove_sq);
+        const Piece pc = dp.to != SQ_NONE ? dp.pc : dp.add_pc;
+        steps.change(view, dp.remove_pc, dp.remove_sq, false);
+        steps.change(view, pc, dp.remove_sq, true);
+    }
+    else
+    {
+        if (dp.remove_sq != SQ_NONE)  // En passant and castling
+        {
+            steps.put(board, dp.remove_pc, dp.remove_sq, false);
+            board = with_piece(board, dp.remove_sq, NO_PIECE);
+        }
+        if (dp.to != SQ_NONE)
+        {
+            board = with_piece(board, dp.to, dp.pc);
+            steps.put(board, dp.pc, dp.to, true);
+        }
+        if (dp.add_sq != SQ_NONE)  // Castling and promotions
+        {
+            board = with_piece(board, dp.add_sq, dp.add_pc);
+            steps.put(board, dp.add_pc, dp.add_sq, true);
+        }
+    }
+
+    dts.count = 0;
+    for (const auto& list : steps.lists)
+    {
+        dts.removed = dts.count;
+        for (const auto& [from, to, pieces] : list)
+        {
+            assert(dts.count < DirtyThreats::MaxSize);
+            dts.from[dts.count]     = from;
+            dts.to[dts.count]       = to;
+            dts.pieces[dts.count++] = pieces;
+        }
+    }
 }
 
 }  // namespace
 
 // Makes the list of threats that a move changed, from the board before the move and the
-// dirty pieces, in the steps in which the move changes the board.
+// dirty pieces.
 void compute_dirty_threats(Dirties& dirties) {
-    const DirtyPiece&   dp    = dirties.dirtyPiece;
-    DirtyThreats* const dts   = &dirties.dirtyThreats;
-    __m512i             board = _mm512_loadu_si512(dirties.boardBefore.data());
+    const DirtyPiece& dp    = dirties.dirtyPiece;
+    DirtyThreats&     dts   = dirties.dirtyThreats;
+    const __m512i     board = _mm512_loadu_si512(dirties.boardBefore.data());
 
     assert(dirties.threatsPending);
     dirties.threatsPending = false;
-    new (dts) DirtyThreats;
 
-    if (dp.add_sq == SQ_NONE && dp.remove_sq == dp.to)  // Capture
-    {
-        dirty_threats_on_put<false>(board, dp.pc, dp.from, dts);
-        board = with_piece(board, dp.from, NO_PIECE);
-        dirty_threats_on_mutate(board, dp.remove_pc, dp.pc, dp.to, dts);
-    }
-    else if (dp.add_sq == SQ_NONE)
-    {
-        if (dp.remove_sq != SQ_NONE)  // En passant
-        {
-            dirty_threats_on_put<false>(board, dp.remove_pc, dp.remove_sq, dts);
-            board = with_piece(board, dp.remove_sq, NO_PIECE);
-        }
+    if (dp.add_sq != SQ_NONE || (dp.remove_sq != SQ_NONE && dp.remove_sq != dp.to))
+        return compute_dirty_threats_in_steps(dp, board, dts);
 
-        const __m512i after = with_piece(with_piece(board, dp.from, NO_PIECE), dp.to, dp.pc);
-        dirty_threats_on_move(board, after, dp.pc, dp.from, dp.to, dts);
-    }
-    else if (type_of(dp.pc) == KING)  // Castling
-    {
-        dirty_threats_on_put<false>(board, dp.pc, dp.from, dts);
-        board = with_piece(board, dp.from, NO_PIECE);
-        dirty_threats_on_put<false>(board, dp.remove_pc, dp.remove_sq, dts);
-        board = with_piece(board, dp.remove_sq, NO_PIECE);
-        board = with_piece(board, dp.to, dp.pc);
-        dirty_threats_on_put<true>(board, dp.pc, dp.to, dts);
-        board = with_piece(board, dp.add_sq, dp.add_pc);
-        dirty_threats_on_put<true>(board, dp.add_pc, dp.add_sq, dts);
-    }
-    else  // Promotion
-    {
-        dirty_threats_on_put<false>(board, dp.pc, dp.from, dts);
-        board = with_piece(board, dp.from, NO_PIECE);
+    const View src(board, dp.from);
+    const u64  srcOutgoing = src.outgoing(dp.pc);
+    const u64  srcIncoming = src.incoming(dp.pc);
 
-        if (dp.remove_sq != SQ_NONE)
-            dirty_threats_on_mutate(board, dp.remove_pc, dp.add_pc, dp.add_sq, dts);
-        else
-        {
-            board = with_piece(board, dp.add_sq, dp.add_pc);
-            dirty_threats_on_put<true>(board, dp.add_pc, dp.add_sq, dts);
-        }
+    ThreatVectors v(src.squares, src.pieces, srcOutgoing, dp.pc, dp.from);
+
+    if (dp.remove_sq == SQ_NONE)  // To an empty square
+    {
+        const View dst(with_piece(board, dp.from, NO_PIECE), dp.to);
+        const u64  dstOutgoing = dst.outgoing(dp.pc);
+        const u64  dstIncoming = dst.incoming(dp.pc);
+
+        const auto [srcSliders, srcVictims] =
+          src.discoveries(Geometry::exclusion_mask(src.squares, dp.to));
+        const auto [dstSliders, dstVictims] =
+          dst.discoveries(Geometry::exclusion_mask(dst.squares, dp.from));
+
+        // At most (8 + 16) * 2 + 8 + 8 = 64
+        v.add_incoming(src.squares, src.pieces, srcIncoming, dp.pc, dp.from);
+        v.add_sliders(dst.squares, dst.pieces, dstSliders, dstVictims);
+        dts.removed = v.count;
+        v.add_outgoing(dst.squares, dst.pieces, dstOutgoing, dp.pc, dp.to);
+        v.add_incoming(dst.squares, dst.pieces, dstIncoming, dp.pc, dp.to);
+        v.add_sliders(src.squares, src.pieces, srcSliders, srcVictims);
     }
+    else  // Capture
+    {
+        // Nothing is said about threats between other pieces along the line of the move: they
+        // would come up with the piece leaving and go with the captured one
+        const View dst(with_piece(board, dp.from, NO_PIECE), dp.to);
+        const u64  mask        = Geometry::exclusion_mask(dst.squares, dp.from);
+        const u64  oldOutgoing = dst.outgoing(dp.remove_pc, mask);
+        const u64  oldIncoming = dst.incoming(dp.remove_pc, mask);
+        const u64  newOutgoing = dst.outgoing(dp.pc);
+        const u64  newIncoming = dst.incoming(dp.pc);
+
+        if (popcount(srcOutgoing) + popcount(srcIncoming) + popcount(oldOutgoing)
+              + popcount(oldIncoming) + popcount(newOutgoing) + popcount(newIncoming)
+            > 56)
+            return compute_dirty_threats_in_steps(dp, board, dts);
+
+        const auto [srcSliders, srcVictims] =
+          src.discoveries(Geometry::exclusion_mask(src.squares, dp.to));
+
+        v.add_incoming(src.squares, src.pieces, srcIncoming, dp.pc, dp.from);
+        v.add_outgoing(dst.squares, dst.pieces, oldOutgoing, dp.remove_pc, dp.to);
+        v.add_incoming(dst.squares, dst.pieces, oldIncoming, dp.remove_pc, dp.to);
+        dts.removed = v.count;
+        v.add_outgoing(dst.squares, dst.pieces, newOutgoing, dp.pc, dp.to);
+        v.add_incoming(dst.squares, dst.pieces, newIncoming, dp.pc, dp.to);
+        v.add_sliders(src.squares, src.pieces, srcSliders, srcVictims);
+    }
+
+    dts.count = v.count;
+    _mm512_store_si512(dts.from.data(), v.from);
+    _mm512_store_si512(dts.to.data(), v.to);
+    _mm512_store_si512(dts.pieces.data(), v.pieces);
 }
 
 // Never called, all lists are made by compute_dirty_threats()

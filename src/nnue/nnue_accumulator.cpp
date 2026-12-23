@@ -703,11 +703,12 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
       white_ksq, black_ksq, target_state.dirtyPawnPairs, thr_removed[WHITE], thr_added[WHITE],
       thr_removed[BLACK], thr_added[BLACK], threat_pp_base, pf_stride);
 
+    PSQFeatureSet::append_changed_indices_both(white_ksq, black_ksq, target_state.dirtyPiece,
+                                               psq_removed[WHITE], psq_added[WHITE],
+                                               psq_removed[BLACK], psq_added[BLACK]);
+
     for (Color c : {WHITE, BLACK})
     {
-        PSQFeatureSet::append_changed_indices(c, c == WHITE ? white_ksq : black_ksq,
-                                              target_state.dirtyPiece, psq_removed[c],
-                                              psq_added[c]);
         update_accumulator(computed.accumulation[c].data(), target_state.accumulation[c].data(),
                            featureTransformer.psq_weights(c == WHITE ? whiteBlock : blackBlock),
                            threat_pp_base, psq_removed[c], psq_added[c], thr_removed[c],

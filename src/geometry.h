@@ -201,8 +201,10 @@ inline __m512i permute_board(__m512i squares, const std::array<Piece, SQUARE_NB>
     return permute_board(squares, _mm512_loadu_epi8(board.data()));
 }
 
+// All squares but those of the ray that holds the square s. No ray holds the square of a
+// knight's move (bit 0 of a byte, ray_fill() does not see it) or the focus itself.
 inline u64 exclusion_mask(__m512i squares, Square s) {
-    return _mm512_cmpneq_epi8_mask(squares, _mm512_set1_epi8(s));
+    return ~(ray_fill(_mm512_cmpeq_epi8_mask(squares, _mm512_set1_epi8(s))) << 1);
 }
 
 inline __m512i convert_pieces_to_pbit(__m512i squares, __m512i pieces) {

@@ -80,10 +80,9 @@ void K32H3::write_indices(const std::array<Piece, SQUARE_NB>& oldPieces,
 }
 #endif
 
-// Index of a feature within its block for a given king position and another piece on
-// some square
+// The offsets of all pieces for a given perspective and king position
 
-IndexType K32H3::make_index(Color perspective, Square s, Piece pc, Square ksq) {
+const std::array<u16, PIECE_NB>& K32H3::piece_offsets(Color perspective, Square ksq) {
     alignas(64) static constexpr auto offsets = [] {
         std::array<std::array<u16, PIECE_NB>, COLOR_NB * SQUARE_NB> table{};
         for (int c = 0; c < COLOR_NB; ++c)
@@ -99,23 +98,69 @@ IndexType K32H3::make_index(Color perspective, Square s, Piece pc, Square ksq) {
         return table;
     }();
 
-    return IndexType(s) ^ offsets[perspective * SQUARE_NB + ksq][pc];
+    return offsets[perspective * SQUARE_NB + ksq];
+}
+
+// Index of a feature within its block for a given king position and another piece on
+// some square
+
+IndexType K32H3::make_index(Color perspective, Square s, Piece pc, Square ksq) {
+    return IndexType(s) ^ piece_offsets(perspective, ksq)[pc];
 }
 
 #ifdef USE_AVX512ICL
+// All changed indices of one or both perspectives, from one vector: no branches on the kind of the
+// move. The lists are read back as vectors right away, and a vector cannot be loaded from single
+// indices that are still in the store queue.
+template<int N>
+sf_always_inline void append_changed_indices_vector(const u16* const (&offsets)[N],
+                                                    const DirtyPiece& diff,
+                                                    K32H3::IndexList* const (&removed)[N],
+                                                    K32H3::IndexList* const (&added)[N]) {
+    static_assert(sizeof(DirtyPiece) == 7 && offsetof(DirtyPiece, from) == 1
+                  && offsetof(DirtyPiece, to) == 2 && offsetof(DirtyPiece, remove_sq) == 3
+                  && offsetof(DirtyPiece, add_sq) == 4 && offsetof(DirtyPiece, remove_pc) == 5
+                  && offsetof(DirtyPiece, add_pc) == 6 && SQ_NONE == 64);
+
+    // Lanes: from, remove_sq, to, add_sq
+    const __m128i dirty   = _mm_maskz_loadu_epi8(0x7F, &diff);
+    const __m128i squares = _mm_shuffle_epi8(dirty, _mm_set_epi64x(-1, i64(0xFF04FF02FF03FF01)));
+    const __m128i pieces  = _mm_shuffle_epi8(dirty, _mm_set_epi64x(-1, i64(0xFF06FF00FF05FF00)));
+
+    const u32 valid       = _mm_testn_epi16_mask(squares, _mm_set1_epi16(SQ_NONE));
+    const int removeCount = popcount(valid & 0x3);
+    const int addCount    = popcount(valid & 0xC);
+
+    for (int i = 0; i < N; ++i)
+    {
+        const __m256i table   = _mm256_load_si256(reinterpret_cast<const __m256i*>(offsets[i]));
+        const __m256i offset  = _mm256_permutexvar_epi16(_mm256_castsi128_si256(pieces), table);
+        const __m128i indices = _mm_xor_si128(squares, _mm256_castsi256_si128(offset));
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(removed[i]->make_space(removeCount)), indices);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(added[i]->make_space(addCount)),
+                         _mm_maskz_compress_epi16(__mmask8(valid & 0xC), indices));
+    }
+}
+
 // Get a list of indices for recently changed features
 
 void K32H3::append_changed_indices(
   Color perspective, Square ksq, const DiffType& diff, IndexList& removed, IndexList& added) {
-    removed.push_back(make_index(perspective, diff.from, diff.pc, ksq));
-    if (diff.to != SQ_NONE)
-        added.push_back(make_index(perspective, diff.to, diff.pc, ksq));
+    append_changed_indices_vector<1>({piece_offsets(perspective, ksq).data()}, diff, {&removed},
+                                     {&added});
+}
 
-    if (diff.remove_sq != SQ_NONE)
-        removed.push_back(make_index(perspective, diff.remove_sq, diff.remove_pc, ksq));
-
-    if (diff.add_sq != SQ_NONE)
-        added.push_back(make_index(perspective, diff.add_sq, diff.add_pc, ksq));
+void K32H3::append_changed_indices_both(Square          white_ksq,
+                                        Square          black_ksq,
+                                        const DiffType& diff,
+                                        IndexList&      white_removed,
+                                        IndexList&      white_added,
+                                        IndexList&      black_removed,
+                                        IndexList&      black_added) {
+    append_changed_indices_vector<2>(
+      {piece_offsets(WHITE, white_ksq).data(), piece_offsets(BLACK, black_ksq).data()}, diff,
+      {&white_removed, &black_removed}, {&white_added, &black_added});
 }
 
 #else
