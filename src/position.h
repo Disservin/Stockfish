@@ -195,6 +195,8 @@ class Position {
     void compute_threats() const;
 
     // Other helpers
+    bool exchange_ge(Square from, Square to, int swap) const;
+    bool gives_special_check(Move m) const;
     template<bool PutPiece, bool ComputeRay = true, class NoRaysContaining = std::nullptr_t>
     void update_piece_threats(Piece               pc,
                               Square              s,
@@ -432,6 +434,18 @@ inline bool Position::capture_stage(Move m) const {
 }
 
 inline Piece Position::captured_piece() const { return st->capturedPiece; }
+
+// Tests whether a legal move gives a check. Nearly all moves are normal ones that do not
+// open a line, these are looked up here.
+inline bool Position::gives_check(Move m) const {
+    assert(m.is_ok());
+    assert(color_of(moved_piece(m)) == sideToMove);
+
+    if (m.type_of() == NORMAL && !(blockers_for_king(~sideToMove) & m.from_sq()))
+        return check_squares(type_of(moved_piece(m))) & m.to_sq();
+
+    return gives_special_check(m);
+}
 
 inline void Position::put_piece(Piece pc, Square s, DirtyThreats* const dts) {
     board[s] = pc;
