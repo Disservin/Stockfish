@@ -306,9 +306,10 @@ class AffineTransformSparseInput {
             acc[k] = vec_add_32(vec_add_32(acc[k], acc[k + NumAccums]), acc[k + 2 * NumAccums]);
         #endif
 
-        while (start < end)
+        // GCC up to 13 unrolls this loop like the inner one, unless the step stands in its head
+        ROLLED_FOR (; start < end; ++start)
         {
-            const isize   i  = *start++;
+            const isize   i  = *start;
             const invec_t in = vec_load_32(input + i * sizeof(i32));
             const auto    col =
               reinterpret_cast<const invec_t*>(&weights_cp[i * OutputDimensions * ChunkSize]);
