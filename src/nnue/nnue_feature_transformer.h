@@ -26,6 +26,7 @@
 #include <cstring>
 #include <iosfwd>
 #include <iterator>
+#include <numeric>
 #include <vector>
 
 #include "../position.h"
@@ -135,25 +136,25 @@ class FeatureTransformer {
              ^ (OutputDimensions * 2);
     }
 
-    void permute_weights() {
-        permute<16, PackusEpi16Order>(biases);
+    template<usize N>
+    static void arrange_biases(std::array<BiasType, N>& values) {
+        permute<16, PackusEpi16Order>(values);
+    }
 
-        // With USE_PAIRED_WIDENING_ADD the unpack step is the inverse of the packus
-        // step, so we don't need to permute the weights at all. But maddubs wants unsigned
-        // weights: store them with an offset of 128.
-        // With USE_EVEN_ODD_WIDENING the even bytes of a vector of weights are added to the first
-        // of two vectors that are packed later on, the odd bytes to the second.
+    // With USE_PAIRED_WIDENING_ADD the unpack step is the inverse of the packus
+    // step, so we don't need to permute the weights at all. But maddubs wants unsigned
+    // weights: store them with an offset of 128.
+    // With USE_EVEN_ODD_WIDENING the even bytes of a vector of weights are added to the first
+    // of two vectors that are packed later on, the odd bytes to the second.
+    template<typename T, usize N>
+    static void arrange_weights(std::array<T, N>& values) {
 #if defined(USE_EVEN_ODD_WIDENING)
-        permute<1, EvenOddOrder>(weights);
-        permute<1, EvenOddOrder>(threatAndPpWeights);
+        permute<1, EvenOddOrder>(values);
 #elif !defined(USE_PAIRED_WIDENING_ADD)
-        permute<8, PackusEpi16Order>(weights);
-        permute<8, PackusEpi16Order>(threatAndPpWeights);
+        permute<8, PackusEpi16Order>(values);
 #else
-        for (auto& weight : weights)
-            weight = WeightType(weight ^ -128);
-        for (auto& weight : threatAndPpWeights)
-            weight = ThreatWeightType(weight ^ -128);
+        for (auto& value : values)
+            value = T(value ^ -128);
 #endif
     }
 
@@ -189,14 +190,25 @@ class FeatureTransformer {
 
         read_little_endian(stream, weights.data(), weights.size());
 
-        permute_weights();
+        arrange_biases(biases);
+        arrange_weights(weights);
+        arrange_weights(threatAndPpWeights);
 
         return !stream.fail();
     }
 
-    // Tells in which order the rows of weights lie in memory
+    // Tells how the parameters lie in memory: what becomes of a few known values when they are
+    // loaded, and the order of the rows
     static usize get_layout_hash() {
-        usize h = 0;
+        std::array<BiasType, 64>    someBiases{};
+        std::array<WeightType, 128> someWeights{};
+        std::iota(someBiases.begin(), someBiases.end(), BiasType(0));
+        std::iota(someWeights.begin(), someWeights.end(), WeightType(0));
+        arrange_biases(someBiases);
+        arrange_weights(someWeights);
+
+        usize h = get_raw_data_hash(someBiases);
+        hash_combine(h, get_raw_data_hash(someWeights));
 
         for (const auto& features :
              {ThreatFeatureSet::features_of_rows(), PairFeatureSet::features_of_rows()})

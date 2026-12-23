@@ -266,6 +266,7 @@ usize Network::get_content_hash() const {
 
 usize Network::get_layout_hash() {
     usize h = FeatureTransformer::get_layout_hash();
+    hash_combine(h, NetworkArchitecture::get_layout_hash());
     hash_combine(h, sizeof(Network));
     return h;
 }

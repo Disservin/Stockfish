@@ -72,7 +72,7 @@ class Network {
 
     usize get_content_hash() const;
 
-    // Differs between versions that store the same parameters differently
+    // Differs between builds that store the same parameters differently
     static usize get_layout_hash();
 
     Value evaluate(const Position&    pos,
