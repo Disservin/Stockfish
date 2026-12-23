@@ -281,6 +281,9 @@ ifeq ($(findstring -bmi2,$(ARCH)),-bmi2)
 	pext = yes
 endif
 
+# The CPUs with AVX-512 and without VNNI, Skylake servers and Skylake-X, get the 256-bit code: with
+# both threads of a core busy, a single 512-bit instruction among the multiplications lowers the clock
+# of the core by an eighth.
 ifeq ($(findstring -avx512,$(ARCH)),-avx512)
 	popcnt = yes
 	sse = yes
@@ -289,7 +292,6 @@ ifeq ($(findstring -avx512,$(ARCH)),-avx512)
 	sse41 = yes
 	avx2 = yes
 	pext = yes
-	avx512 = yes
 endif
 
 ifeq ($(findstring -vnni512,$(ARCH)),-vnni512)
