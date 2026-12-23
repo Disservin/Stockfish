@@ -348,30 +348,26 @@ class AffineTransformSparseInput {
         #endif
 
         #if defined(USE_AVXVNNI)
+            // The first column is added before the question whether there is a second one. GCC 13
+            // keeps two copies of the sums otherwise and moves them in every round.
             while (bits)
             {
                 const isize   i0   = pop_lsb(bits);
                 const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
                 const auto    col0 = reinterpret_cast<const invec_t*>(
                   &weights_base[i0 * OutputDimensions * ChunkSize]);
+                UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
+                    vec_add_dpbusd_32(acc[l], in0, col0[l]);
 
                 if (!bits)
-                {
-                    for (IndexType l = 0; l < NumAccums; ++l)
-                        vec_add_dpbusd_32(acc[l], in0, col0[l]);
                     break;
-                }
 
                 const isize   i1   = pop_lsb(bits);
                 const invec_t in1  = vec_load_32(base_addr + i1 * sizeof(i32));
                 const auto    col1 = reinterpret_cast<const invec_t*>(
                   &weights_base[i1 * OutputDimensions * ChunkSize]);
-
                 UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
-                {
-                    vec_add_dpbusd_32(acc[l], in0, col0[l]);
                     vec_add_dpbusd_32(acc[l + NumAccums], in1, col1[l]);
-                }
             }
         #elif defined(USE_NEON_DOTPROD)
             while (bits)
