@@ -65,19 +65,28 @@ const AccumulatorState& AccumulatorStack::latest() const noexcept { return accum
 
 AccumulatorState& AccumulatorStack::mut_latest() noexcept { return accumulators[size - 1]; }
 
+// Forgets all that was computed, for a new network
+void AccumulatorStack::clear() noexcept {
+    for (auto& state : accumulators)
+        state.computedKey.fill(0);
+    reset();
+}
+
 void AccumulatorStack::reset() noexcept {
     accumulators[0].dirtyPiece     = {};
     accumulators[0].threatsPending = false;
     new (&accumulators[0].dirtyThreats) DirtyThreats;
     new (&accumulators[0].dirtyPawnPairs) DirtyPawnPairs;
-    accumulators[0].computed.fill(false);
+
+    // No move leads to the root, any key will do that is not the one of a side to be computed
+    accumulators[0].key = 1;
+    accumulators[0].computedKey.fill(0);
     size = 1;
 }
 
 Dirties& AccumulatorStack::push(const Position& pos) noexcept {
     assert(size < MaxSize);
-    auto& st = accumulators[size];
-    st.computed.fill(false);
+    auto& st       = accumulators[size];
     st.blockBefore = PSQFeatureSet::block_state(pos);
 #ifndef USE_AVX512ICL
     new (&st.dirtyThreats) DirtyThreats;
@@ -99,7 +108,7 @@ void AccumulatorStack::evaluate(const Position&           pos,
     const usize last_white = find_last_usable_accumulator(WHITE, pos);
     const usize last_black = find_last_usable_accumulator(BLACK, pos);
 
-    if (accumulators[last_white].computed[WHITE] && accumulators[last_black].computed[BLACK])
+    if (accumulators[last_white].computed(WHITE) && accumulators[last_black].computed(BLACK))
         forward_update_incremental_both(pos, featureTransformer, last_white, last_black);
     else
     {
@@ -114,7 +123,7 @@ void AccumulatorStack::evaluate_side(Color                     perspective,
                                      AccumulatorCaches&        cache,
                                      usize                     last_usable_accum) noexcept {
 
-    if (accumulators[last_usable_accum].computed[perspective]
+    if (accumulators[last_usable_accum].computed(perspective)
         || try_hybrid_update(perspective, pos, featureTransformer, cache, last_usable_accum))
         forward_update_incremental(perspective, pos, featureTransformer, last_usable_accum);
 
@@ -140,7 +149,7 @@ usize AccumulatorStack::find_last_usable_accumulator(Color perspective,
     // All traversed states must use the same block.
     for (usize curr_idx = idx; curr_idx > 0; curr_idx--)
     {
-        if (accumulators[curr_idx].computed[perspective])
+        if (accumulators[curr_idx].computed(perspective))
             return curr_idx;
 
         const auto& dirtyPiece = accumulators[curr_idx].dirtyPiece;
@@ -164,7 +173,7 @@ void AccumulatorStack::forward_update_incremental(Color                     pers
                                PSQFeatureSet::block(pos, perspective), featureTransformer, begin,
                                size);
 
-    assert(latest().computed[perspective]);
+    assert(latest().computed(perspective));
 }
 
 void AccumulatorStack::forward_update_incremental(Color                     perspective,
@@ -176,7 +185,7 @@ void AccumulatorStack::forward_update_incremental(Color                     pers
 
     assert(begin < accumulators.size());
     assert(end <= size);
-    assert(accumulators[begin].computed[perspective]);
+    assert(accumulators[begin].computed(perspective));
 
     for (usize next = begin + 1; next < end; next++)
     {
@@ -193,7 +202,7 @@ void AccumulatorStack::backward_update_incremental(Color                     per
 
     assert(end < accumulators.size());
     assert(end < size);
-    assert(latest().computed[perspective]);
+    assert(latest().computed(perspective));
 
     const Square ksq      = pos.square<KING>(perspective);
     const int    psqBlock = PSQFeatureSet::block(pos, perspective);
@@ -205,7 +214,7 @@ void AccumulatorStack::backward_update_incremental(Color                     per
                                        accumulators[next], accumulators[next + 1]);
     }
 
-    assert(accumulators[end].computed[perspective]);
+    assert(accumulators[end].computed(perspective));
 }
 
 void AccumulatorStack::forward_update_incremental_both(const Position&           pos,
@@ -215,8 +224,8 @@ void AccumulatorStack::forward_update_incremental_both(const Position&          
 
     assert(white_begin < size);
     assert(black_begin < size);
-    assert(accumulators[white_begin].computed[WHITE]);
-    assert(accumulators[black_begin].computed[BLACK]);
+    assert(accumulators[white_begin].computed(WHITE));
+    assert(accumulators[black_begin].computed(BLACK));
 
     const Square ksq[COLOR_NB]      = {pos.square<KING>(WHITE), pos.square<KING>(BLACK)};
     const int    psqBlock[COLOR_NB] = {PSQFeatureSet::block(pos, WHITE),
@@ -238,8 +247,8 @@ void AccumulatorStack::forward_update_incremental_both(const Position&          
         update_accumulator_incremental_both(featureTransformer, ksq, psqBlock, accumulators[next],
                                             accumulators[next - 1]);
 
-    assert(latest().computed[WHITE]);
-    assert(latest().computed[BLACK]);
+    assert(latest().computed(WHITE));
+    assert(latest().computed(BLACK));
 }
 
 namespace {
@@ -640,8 +649,8 @@ void update_accumulator_incremental(Color                     perspective,
                                     AccumulatorState&         target_state,
                                     const AccumulatorState&   computed) {
 
-    assert(computed.computed[perspective]);
-    assert(!target_state.computed[perspective]);
+    assert(computed.computed(perspective));
+    assert(!target_state.computed(perspective));
 
     // The size must be enough to contain the largest possible update.
     // That might depend on the feature set and generally relies on the
@@ -663,7 +672,7 @@ void update_accumulator_incremental(Color                     perspective,
     update_accumulator(computed.accumulation[perspective].data(),
                        target_state.accumulation[perspective].data(), lists);
 
-    target_state.computed[perspective] = true;
+    target_state.set_computed(perspective);
 }
 
 // First the side of the player who moved: most of the threats that change are those of his own
@@ -674,10 +683,10 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
                                          AccumulatorState&       target_state,
                                          const AccumulatorState& computed) {
 
-    assert(computed.computed[WHITE]);
-    assert(computed.computed[BLACK]);
-    assert(!target_state.computed[WHITE]);
-    assert(!target_state.computed[BLACK]);
+    assert(computed.computed(WHITE));
+    assert(computed.computed(BLACK));
+    assert(!target_state.computed(WHITE));
+    assert(!target_state.computed(BLACK));
 
     const Color first  = color_of(target_state.dirtyPiece.pc);
     const Color second = ~first;
@@ -696,7 +705,7 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
                                          featureTransformer.psq_weights(psqBlock[c]), lists, false);
         update_accumulator(computed.accumulation[c].data(), target_state.accumulation[c].data(),
                            lists);
-        target_state.computed[c] = true;
+        target_state.set_computed(c);
     };
 
     update(first);
@@ -902,7 +911,7 @@ void update_accumulator_refresh_cache(Color                     perspective,
 
     update_cache_entry(entry, perspective, ksq, pos.piece_array(), pos.pieces(), psqWeights);
 
-    accumulator.computed[perspective] = true;
+    accumulator.set_computed(perspective);
 
     RowLists lists;
     ThreatFeatureSet::list_active_rows(perspective, pos, thrWeights, lists);
@@ -937,11 +946,11 @@ bool AccumulatorStack::try_hybrid_update(Color                     perspective,
     if (((int(oldKsq) ^ int(ksq)) & FILE_E) || (oldKsq == ksq && oldBlock == psqBlock))
         return false;
 
-    if (!accumulators[idx - 1].computed[perspective])
+    if (!accumulators[idx - 1].computed(perspective))
     {
         const usize begin = find_last_usable_accumulator(perspective, oldBlock, idx - 1);
 
-        if (!accumulators[begin].computed[perspective])
+        if (!accumulators[begin].computed(perspective))
             return false;
 
         forward_update_incremental(perspective, oldKsq, oldBlock, featureTransformer, begin, idx);
@@ -953,8 +962,8 @@ bool AccumulatorStack::try_hybrid_update(Color                     perspective,
     for (usize i = size - 1; i > idx; --i)
         undo_dirty_piece(accumulators[i].dirtyPiece, pieces, pieceBB);
 
-    assert(accumulators[idx - 1].computed[perspective]);
-    assert(!target.computed[perspective]);
+    assert(accumulators[idx - 1].computed(perspective));
+    assert(!target.computed(perspective));
 
     auto     previousPieces  = pieces;  // copies 64 bytes!
     Bitboard previousPieceBB = pieceBB;
@@ -987,7 +996,7 @@ bool AccumulatorStack::try_hybrid_update(Color                     perspective,
     // need to replace, with the help of the cached psq accumulations of both
     exchange_psq(toAcc.data(), oldEntry.accumulation.data(), newEntry.accumulation.data());
 
-    target.computed[perspective] = true;
+    target.set_computed(perspective);
 
     return true;
 }
