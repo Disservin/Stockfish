@@ -47,6 +47,17 @@ inline Bitboard byteswap_bb(Bitboard b) {
 #endif
 }
 
+// The ranks in reverse order, on ARM the files too. There Clang would compute two lines at
+// once in vector registers, but the way to these and back takes longer than all the rest.
+inline Bitboard reverse_bb(Bitboard b) {
+#if defined(__aarch64__) && defined(__GNUC__)
+    asm("rbit %0, %1" : "=r"(b) : "r"(b));
+    return b;
+#else
+    return byteswap_bb(b);
+#endif
+}
+
 // Sliding attacks by hyperbola quintessence,
 // see https://www.chessprogramming.org/Hyperbola_Quintessence
 struct alignas(32) DualMagic {
@@ -119,10 +130,10 @@ sf_always_inline std::pair<Bitboard, Bitboard> both_attacks_bb(Square s, Bitboar
     return {Bitboard(wasm_i64x2_extract_lane(diags, 0) | wasm_i64x2_extract_lane(diags, 1)),
             Bitboard(wasm_i64x2_extract_lane(file, 0)) | rankAttacks};
 #else
-    const Bitboard rr        = byteswap_bb(m.square);
+    const Bitboard rr        = reverse_bb(m.square);
     const auto     hyperbola = [&](Bitboard mask) {
         const Bitboard o = occupied & mask;
-        return ((o - m.square) ^ byteswap_bb(byteswap_bb(o) - rr)) & mask;
+        return ((o - m.square) ^ reverse_bb(reverse_bb(o) - rr)) & mask;
     };
 
     return {hyperbola(m.maskDiag) | hyperbola(m.maskAntidiag), hyperbola(m.maskFile) | rankAttacks};
