@@ -329,8 +329,8 @@ Search::Worker::Worker(SharedState&                   sharedState,
                        NumaReplicatedAccessToken      token) :
     // Unpack the SharedState struct into member variables
     sharedHistory(sharedState.sharedHistories.at(token.get_numa_index())),
-    continuationHistory(sharedHistory.continuationHistory()),
-    continuationCorrectionHistory(sharedHistory.continuationCorrectionHistory()),
+    continuationHistory(sharedHistory.continuation_block(numaThreadId).table),
+    continuationCorrectionHistory(sharedHistory.continuation_block(numaThreadId).corrections),
     threads(sharedState.threads),
     tt(sharedState.tt),
     network(sharedState.network),
@@ -839,11 +839,11 @@ void Search::Worker::clear() {
     captureHistory.fill(-731);
 
     // Each thread clears its part of the dynamically-sized shared histories.
-    // The constant-size continuation histories are initialized by thread 0 of each NUMA node.
+    // The first threads of each NUMA node initialize a block of continuation histories each.
     sharedHistory.correctionHistory.clear_range(-5, numaThreadIdx, numaTotal);
     sharedHistory.pawnHistory.clear_range(-1292, numaThreadIdx, numaTotal);
 
-    if (numaThreadIdx == 0)
+    if (numaThreadIdx < sharedHistory.continuationHistoryParts)
     {
         for (bool inCheck : {false, true})
             for (StatsType c : {NoCaptures, Captures})

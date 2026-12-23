@@ -192,19 +192,23 @@ struct ContinuationHistoryBlock {
 // Set of histories shared between groups of threads. To avoid excessive
 // cross-node data transfer, histories are shared only between threads
 // on a given NUMA node. The passed size must be a power of two to make
-// the indexing more efficient.
+// the indexing more efficient. Threads that write to the same entries slow each other
+// down, so in groups of more than eight every two of them have continuation histories of their own.
 struct SharedHistories {
     SharedHistories(usize threadCount) :
         correctionHistory(threadCount),
-        continuationHistoryBlock(make_unique_large_page<ContinuationHistoryBlock>()),
+        continuationHistoryParts(threadCount > 8 ? threadCount / 2 : 1),
+        continuationHistoryBlocks(
+          make_unique_large_page<ContinuationHistoryBlock[]>(continuationHistoryParts)),
         pawnHistory(threadCount) {
         assert((threadCount & (threadCount - 1)) == 0 && threadCount != 0);
         sizeMinus1         = correctionHistory.get_size() - 1;
         pawnHistSizeMinus1 = pawnHistory.get_size() - 1;
     }
 
-    auto& continuationHistory() { return continuationHistoryBlock->table; }
-    auto& continuationCorrectionHistory() { return continuationHistoryBlock->corrections; }
+    auto& continuation_block(usize numaThreadIdx) {
+        return continuationHistoryBlocks[numaThreadIdx & (continuationHistoryParts - 1)];
+    }
 
     usize get_size() const { return sizeMinus1 + 1; }
 
@@ -238,9 +242,10 @@ struct SharedHistories {
         return correctionHistory[pos.non_pawn_key(c) & sizeMinus1];
     }
 
-    UnifiedCorrectionHistory               correctionHistory;
-    LargePagePtr<ContinuationHistoryBlock> continuationHistoryBlock;
-    PawnHistory                            pawnHistory;
+    UnifiedCorrectionHistory                 correctionHistory;
+    const usize                              continuationHistoryParts;
+    LargePagePtr<ContinuationHistoryBlock[]> continuationHistoryBlocks;
+    PawnHistory                              pawnHistory;
 
 
    private:
