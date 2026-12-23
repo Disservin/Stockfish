@@ -76,12 +76,14 @@ inline int all_node_reduction(int r, int depth) {
     // as long as numerator times divisor stays below 2^40.
     constexpr i64         Scale       = i64(1) << 40;
     static constexpr auto Multipliers = [] {
-        std::array<int, MAX_PLY> table{};
-        for (int d = 1; d < MAX_PLY; ++d)
+        std::array<int, MAX_PLY + 4> table{};
+        for (int d = 1; d < int(table.size()); ++d)
             table[d] = int((Scale + 256 * d + 285) / (256 * d + 286));
         return table;
     }();
-    assert(depth > 0 && depth < MAX_PLY && std::abs(r) < 60000);
+    // A node begins with a depth below MAX_PLY. The hindsight rules can add three plies
+    // and the singular search one.
+    assert(depth > 0 && usize(depth) < Multipliers.size() && std::abs(r) < 60000);
     return int(divide<Scale>(i64(r * 268) * Multipliers[depth]));
 }
 
