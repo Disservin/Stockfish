@@ -387,12 +387,12 @@ sf_always_inline void increment_index(IndexType& j) { j += Tiling::TileHeight; }
 // next tile of a row while its current tile is being added. Behind the last tile of
 // a row lies another row, and lines of it in the cache would only be in the way.
 // Rows of only two tiles (AVX-512) get no lead time from this and are faster without
-// it, and so are AMD Zen 1/2, which only get builds without pext.
+// it.
 [[maybe_unused]] sf_always_inline IndexType next_tile(IndexType j) {
     return std::min(j + Tiling::TileHeight, Dimensions - Tiling::TileHeight);
 }
 
-    #if defined(USE_PEXT)
+    #if defined(USE_AVX2)
 constexpr bool PrefetchTiles = Dimensions / Tiling::TileHeight > 2;
     #else
 constexpr bool PrefetchTiles = false;
