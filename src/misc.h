@@ -593,6 +593,33 @@ void move_to_front(std::vector<T>& vec, Predicate pred) {
     #define ROLLED_FOR(...) for (__VA_ARGS__)
 #endif
 
+// x / D without the division instruction. GCC optimizes code that is rare in the profile for size
+// and divides there even by constants, which takes over 20 cycles on Intel CPUs before Ice Lake.
+template<i64 D, typename T>
+sf_always_inline constexpr T divide(const T x) {
+    static_assert(D > 1 && (std::is_same_v<T, i32> || std::is_same_v<T, i64>) );
+
+    constexpr int Log2 = [] {
+        int n = 0;
+        while ((i64(1) << n) < D)
+            ++n;
+        return n;
+    }();
+
+    if constexpr (D == i64(1) << Log2)
+        return (x + ((x >> (8 * sizeof(T) - 1)) & T(D - 1))) >> Log2;
+    else
+    {
+        // The reciprocal is rounded up, which adds less than 1 / D to the quotient of any x of
+        // 32 bits. Negative quotients are rounded towards zero afterwards.
+        static_assert(sizeof(T) == 4 && D < i64(1) << 31);
+        constexpr int Shift = 31 + Log2;
+        constexpr i64 Mult  = ((i64(1) << Shift) + D - 1) / D;
+
+        return T((x * Mult) >> Shift) + (x < 0);
+    }
+}
+
 void set_console_utf8();
 
 }  // namespace Stockfish

@@ -71,7 +71,7 @@ struct StatsEntry {
         // Make sure that bonus is in range [-D, D]
         int clampedBonus = std::clamp(bonus, -D, D);
         T   val          = *this;
-        *this            = val + clampedBonus - val * std::abs(clampedBonus) / D;
+        *this            = val + clampedBonus - divide<D>(val * std::abs(clampedBonus));
 
         assert(std::abs(T(*this)) <= D);
     }
