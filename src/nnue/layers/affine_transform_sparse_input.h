@@ -124,9 +124,6 @@ class AffineTransformSparseInput {
                                              const NNZInfo<InDims>& nnzInfo) const {
         constexpr IndexType NumRegs = OutputDimensions / 8;
 
-        u8        list[InputDimensions / ChunkSize + 8];
-        const u8* end = nnzInfo.write_indices(list);
-
         const __m256i ones = _mm256_set1_epi16(1);
         const __m256i swap =
           _mm256_set1_epi64x(0x0607040502030001);  // the two bytes of every 16-bit lane
@@ -144,16 +141,21 @@ class AffineTransformSparseInput {
         UNROLLED_FOR (IndexType k = 0; k < NumRegs; ++k)
             acc[k] = bias[k];
 
-        ROLLED_FOR (const u8* group = list; group < end; group += 4)
+        ROLLED_FOR (const u8* group = nnzInfo.blocks; group < nnzInfo.blocksEnd; group += 4)
         {
             const __m256i* col[4];
             __m256i        in[4];
             UNROLLED_FOR (IndexType j = 0; j < 4; ++j)
             {
-                const isize i = group[j];
-                in[j]         = _mm256_set1_epi32(load_as<i32>(input + i * isize(ChunkSize)));
-                col[j]        = reinterpret_cast<const __m256i*>(
-                  &weights_cp[i * isize(OutputDimensions * ChunkSize)]);
+                const usize i = group[j];
+                in[j]         = _mm256_set1_epi32(load_as<i32>(input + i * ChunkSize));
+    #if defined(__GNUC__)
+                // First the input, then the index can be turned into the address of the weights
+                // where it is
+                asm("" : "+x"(in[j]));
+    #endif
+                col[j] =
+                  reinterpret_cast<const __m256i*>(&weights_cp[i * OutputDimensions * ChunkSize]);
             }
     #if defined(__GNUC__)
             // GCC would fold the offsets of the registers into the indices, more adds for each
