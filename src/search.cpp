@@ -1308,9 +1308,9 @@ moves_loop:  // When in check, search starts here
             (ss + 1)->pv = nullptr;
 
         extension              = 0;
-        const bool  capture    = pos.capture_stage(move);
-        const bool  givesCheck = pos.gives_check(move);
         const Piece movedPiece = pos.moved_piece(move);
+        const bool  givesCheck = pos.gives_check(move);
+        const bool  capture    = pos.capture_stage(move);
 
         // Calculate new depth for this move
         newDepth = depth - 1;
