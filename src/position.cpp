@@ -126,6 +126,15 @@ inline void swap_nibble(std::array<u8, 32>& p, Square s1, Square s2) {
     p[i2] ^= swap << sh2;
 }
 
+// Whether one board becomes the other when the pieces on two squares change places. Not inlined:
+// rarely needed, and the vectors would make the caller align its stack.
+sf_never_inline bool
+equal_after_swap(const std::array<u8, 32>& a, const std::array<u8, 32>& b, Square s1, Square s2) {
+    auto swapped = a;
+    swap_nibble(swapped, s1, s2);
+    return swapped == b;
+}
+
 }  // namespace
 
 
@@ -1808,9 +1817,9 @@ bool Position::see_ge(Move m, int threshold) const {
     return exchange_ge(from, to, swap);
 }
 
-// The second half of see_ge(): plays out the captures on the target square. We'll
-// use an algorithm similar to alpha-beta pruning with a null window. The value of
-// the moved piece minus what the move may still lose is in swap, which is positive.
+// The second part of see_ge(): what the maps of the attacked squares know about the
+// captures on the target square. The value of the moved piece minus what the move may
+// still lose is in swap, which is positive.
 bool Position::exchange_ge(Square from, Square to, int swap) const {
 
     // The threats look through our king and do not know about pinned pieces
@@ -1828,6 +1837,13 @@ bool Position::exchange_ge(Square from, Square to, int swap) const {
         if ((lesser & to) && !checkers() && !pinners(sideToMove))
             return false;
     }
+
+    return play_exchange(from, to, swap);
+}
+
+// The last part of see_ge(): plays out the captures on the target square. We'll
+// use an algorithm similar to alpha-beta pruning with a null window.
+sf_never_inline bool Position::play_exchange(Square from, Square to, int swap) const {
 
     Bitboard occupied  = pieces() ^ from ^ to;  // xoring to is important for pinned piece logic
     Color    stm       = sideToMove;
@@ -1975,10 +1991,7 @@ bool Position::upcoming_repetition(int ply) const {
                 // The path must be clear of pieces for a move to be legal.
                 if (!((between_bb(s1, s2) ^ s2) & pieces()))
                 {
-                    auto b = st->piecePlacement;
-                    swap_nibble(b, s1, s2);
-
-                    if (b == stp->piecePlacement)
+                    if (equal_after_swap(st->piecePlacement, stp->piecePlacement, s1, s2))
                     {
                         // For nodes before or at the root, check that the move is a
                         // repetition rather than a move to the current position.

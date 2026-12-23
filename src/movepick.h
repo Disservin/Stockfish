@@ -30,6 +30,10 @@ namespace Stockfish {
 
 class Position;
 
+namespace Search {
+struct Stack;
+}
+
 enum Stages : i8;
 
 // The MovePicker class is used to pick one legal move at a time from the
@@ -49,22 +53,25 @@ class MovePicker {
                const ButterflyHistory*,
                const LowPlyHistory*,
                const CapturePieceToHistory*,
-               const PieceToHistory**,
                const SharedHistories*,
-               int);
+               const Search::Stack*);
     MovePicker(const Position&, Move, int, const CapturePieceToHistory*);
     Move next_move();
     void skip_quiet_moves();
 
    private:
+    // Whatever works with vectors is not inlined: next_move() would have to align its stack at
+    // every call, and lose a register for that
     template<GenType T>
     void                       generate_and_score();
     void                       generate_quiets();
     void                       finish_quiets(int best);
+    const PieceToHistory&      continuation_history(int i) const;
     std::array<const char*, 6> history_rows(Piece pc) const;
     void                       prefetch_history_rows() const;
     int                        largest_key_below(int key) const;
     Move                       next_in_order();
+    Move                       next_capture();
     template<typename Pred>
     Move select(Pred);
     Move best_quiet(int score);
@@ -76,14 +83,13 @@ class MovePicker {
     const ButterflyHistory*      mainHistory;
     const LowPlyHistory*         lowPlyHistory;
     const CapturePieceToHistory* captureHistory;
-    const PieceToHistory**       continuationHistory;
     const SharedHistories*       sharedHistory;
+    const Search::Stack*         ss;
     Move                         ttMove;
     Stages                       stage;
     Stages                       first_stage;
     int                          threshold;
-    Depth                        depth = 0;
-    int                          ply;
+    Depth                        depth      = 0;
     bool                         skipQuiets = false;
 
     // The list of moves is not sorted. Every move has a key, and the next one is looked for in

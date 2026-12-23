@@ -209,6 +209,7 @@ class Position {
 
     // Other helpers
     bool exchange_ge(Square from, Square to, int swap) const;
+    bool play_exchange(Square from, Square to, int swap) const;
     bool gives_special_check(Move m) const;
     template<bool PutPiece, bool ComputeRay = true, class NoRaysContaining = std::nullptr_t>
     void update_piece_threats(Piece               pc,

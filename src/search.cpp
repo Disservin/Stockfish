@@ -1266,13 +1266,8 @@ moves_loop:  // When in check, search starts here
         && !is_decisive(beta) && is_valid(ttData.value) && !is_decisive(ttData.value) && !seekMate)
         return probCutBeta;
 
-    const PieceToHistory* contHist[] = {
-      (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
-      (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
-
-
-    MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
-                  &sharedHistory, ss->ply);
+    MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory,
+                  &sharedHistory, ss);
 
     value = bestValue;
 
@@ -1358,8 +1353,8 @@ moves_loop:  // When in check, search starts here
             }
             else if (!ss->followPV || !PvNode)
             {
-                int history = (961 * (*contHist[0])[movedPiece][move.to_sq()]
-                               + 923 * (*contHist[1])[movedPiece][move.to_sq()]
+                int history = (961 * (*(ss - 1)->continuationHistory)[movedPiece][move.to_sq()]
+                               + 923 * (*(ss - 2)->continuationHistory)[movedPiece][move.to_sq()]
                                + 1012 * sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()])
                             / 1024;
 
@@ -1520,8 +1515,8 @@ moves_loop:  // When in check, search starts here
                   (973 * int(PieceValue[pos.captured_piece()]) + 124 * *ss->captureEntry) / 128;
             else
                 ss->statScore = (2236 * mainHistory[us][move.raw()]
-                                 + 1160 * (*contHist[0])[movedPiece][move.to_sq()]
-                                 + 1082 * (*contHist[1])[movedPiece][move.to_sq()])
+                                 + 1160 * (*(ss - 1)->continuationHistory)[movedPiece][move.to_sq()]
+                                 + 1082 * (*(ss - 2)->continuationHistory)[movedPiece][move.to_sq()])
                               / 1024;
 
             // Decrease/increase reduction for moves with a good/bad history
@@ -1873,15 +1868,13 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         futilityBase = ss->staticEval + 316;
     }
 
-    const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
-
     Square prevSq = (ss - 1)->currentMove.is_ok() ? (ss - 1)->currentMove.to_sq() : SQ_NONE;
 
     // Initialize a MovePicker object for the current position, and prepare
     // to search the moves. We presently use two stages of move generator in
     // quiescence search: captures, or evasions only when in check.
     MovePicker mp(pos, ttData.move, DEPTH_QS, &mainHistory, &lowPlyHistory, &captureHistory,
-                  contHist, &sharedHistory, ss->ply);
+                  &sharedHistory, ss);
 
     // Step 5. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
