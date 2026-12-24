@@ -1604,6 +1604,28 @@ Key Position::prefetch_key(Move m) const {
     return adjust_key50<true>(k, st->rule50 * !((type_of(pc) == PAWN) | bool(captured)));
 }
 
+// The key of the position after a legal move. Only a move that does more to the key than to take one
+// piece from its square to another and to end the right to capture en passant is made to find out.
+Key Position::key_after(Move m) {
+    const Square from = m.from_sq();
+    const Square to   = m.to_sq();
+
+    const bool doubleStep = type_of(piece_on(from)) == PAWN && (int(to) ^ int(from)) == 16;
+
+    if (m.type_of() != NORMAL || doubleStep
+        || (st->castlingRights & (castlingRightsMask[from] | castlingRightsMask[to])))
+    {
+        do_move(m);
+        const Key k = key();
+        undo_move(m);
+        return k;
+    }
+
+    const Key ep = st->epSquare != SQ_NONE ? Zobrist::enpassant[file_of(st->epSquare)] : 0;
+
+    return prefetch_key(m) ^ ep;
+}
+
 // Helper used to do/undo a castling move. This is a bit
 // tricky in Chess960 where from/to squares can overlap.
 template<bool Do>

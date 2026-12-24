@@ -161,6 +161,7 @@ class Position {
     // Accessing hash keys
     Key key() const;
     Key prefetch_key(Move m) const;
+    Key key_after(Move m);
     Key material_key() const;
     int net_stack() const;
     int net_block(Color perspective) const;
