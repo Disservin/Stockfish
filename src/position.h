@@ -66,20 +66,18 @@ struct alignas(64) StateInfo {
     u64 leftPlacements;
 
     // Not copied when making a move (will be recomputed anyhow). A null move keeps the
-    // fields up to and including piecePlacement.
+    // fields up to and including minorPieceKey.
     alignas(64) Key key;
-    Bitboard           checkersBB;
-    std::array<u8, 32> piecePlacement;
-    Bitboard           blockersForKing[COLOR_NB];
-    Bitboard           checkSquares[PIECE_TYPE_NB];
-    Bitboard           threats[PIECE_TYPE_NB];
-    Bitboard           pinners[COLOR_NB];
-
-    // Copied when making a move, on its own: the first cache line is full
-    Key minorPieceKey;
+    Bitboard checkersBB;
+    Key      minorPieceKey;
+    Move     move;  // The move that led here, not set by a null move
+    alignas(8) Bitboard blockersForKing[COLOR_NB];
+    Bitboard pinners[COLOR_NB];
+    Bitboard checkSquares[PIECE_TYPE_NB];
+    Bitboard threats[PIECE_TYPE_NB];
 };
 
-static_assert(offsetof(StateInfo, key) == 64 && offsetof(StateInfo, checkSquares) == 128);
+static_assert(sizeof(StateInfo) == 256 && offsetof(StateInfo, checkSquares) == 128);
 
 // This error should be used whenever a position is suspected to be unsupported
 // by the engine. In particular positions that may cause hard errors like segmentation fault.
@@ -212,6 +210,7 @@ class Position {
     bool exchange_ge(Square from, Square to, int swap) const;
     bool play_exchange(Square from, Square to, int swap) const;
     bool gives_special_check(Move m) const;
+    bool same_placement(int plies, Square s1 = SQ_A1, Square s2 = SQ_A1) const;
     template<bool PutPiece, bool ComputeRay = true, class NoRaysContaining = std::nullptr_t>
     void update_piece_threats(Piece               pc,
                               Square              s,
