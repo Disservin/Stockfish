@@ -1575,6 +1575,8 @@ moves_loop:  // When in check, search starts here
 
             // Decrease/increase reduction for moves with a good/bad history
             r -= divide<4096>(ss->statScore * 429);
+            if (ttData.bound == BOUND_LOWER)
+                r -= 700;
 
             // Scale up reductions for expected ALL nodes
             r += allNode * all_node_reduction(r, depth);
