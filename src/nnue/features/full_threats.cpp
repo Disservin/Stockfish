@@ -389,15 +389,28 @@ void FullThreats::list_changed_rows(Color                   perspective,
 
     for (int i = 0; i < diff.count; i += 16)
     {
+        const auto load16 = [&](const auto& a) {
+            return _mm_load_si128(reinterpret_cast<const __m128i*>(a.data() + i));
+        };
+        const __m128i squareA = _mm_xor_si128(load16(diff.from), _mm256_castsi256_si128(mirror));
+        const __m128i squareB = _mm_xor_si128(load16(diff.to), _mm256_castsi256_si128(mirror));
+        const __m128i ab      = load16(diff.pieces);
+        const __m128i ba = _mm_gf2p8affine_epi64_epi8(ab, _mm_set1_epi64x(0x1020408001020408), 0);
+
+        // Pieces of the same type attack each other: the threat to the lower square counts
+        const __mmask16 turned = _mm_mask_cmpgt_epi8_mask(
+          _mm_testn_epi8_mask(_mm_xor_si128(ab, ba), _mm256_castsi256_si128(seven)), squareB,
+          squareA);
+
         // Order of the bytes: threats 0-7 twice, 8-15 twice, so that unpacklo makes one vector of
         // 16 numbers of 16 bits out of two of these
-        const auto twice = [&](const auto& a) {
-            const __m128i v = _mm_load_si128(reinterpret_cast<const __m128i*>(a.data() + i));
-            return _mm256_permute4x64_epi64(_mm256_castsi128_si256(v), 0b01010000);
+        const auto twice = [&](__m128i a, __m128i b) {
+            return _mm256_permute4x64_epi64(
+              _mm256_castsi128_si256(_mm_mask_blend_epi8(turned, a, b)), 0b01010000);
         };
-        const __m256i fromSq = _mm256_xor_si256(twice(diff.from), mirror);
-        const __m256i toSq   = _mm256_xor_si256(twice(diff.to), mirror);
-        const __m256i both   = twice(diff.pieces);
+        const __m256i fromSq = twice(squareA, squareB);
+        const __m256i toSq   = twice(squareB, squareA);
+        const __m256i both   = twice(ab, ba);
 
         // Everything as the side of the attacker sees it, with the attacker on the files a to d:
         // his file ^ 7 on the others
@@ -460,11 +473,7 @@ void FullThreats::list_changed_rows(Color                   perspective,
           _mm512_permutex2var_epi8(_mm512_load_si512(t.slot.data()), _mm512_castsi256_si512(pieces),
                                    _mm512_load_si512(t.slot.data() + 64)));
 
-        // Pieces of the same type attack each other: the threat to the lower square counts
-        const __mmask32 excluded =
-          _mm256_movepi8_mask(slot)
-          | _mm256_mask_testn_epi8_mask(_mm256_cmpgt_epi8_mask(toSq, fromSq),
-                                        _mm256_xor_si256(attacker, pieces), seven);
+        const __mmask32 excluded = _mm256_movepi8_mask(slot);
 
         const __m256i scale = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.scale.data()));
         const __m256i base  = _mm256_load_si256(reinterpret_cast<const __m256i*>(t.base.data()));

@@ -1315,66 +1315,117 @@ void Position::undo_move(Move m) {
 
 namespace {
 
-// Puts lists of threats together in registers. Whatever is behind the last one is of no meaning.
+// The threats that a move changes, from the surroundings of its two squares. In the lower half of
+// the vectors are those that are gone, in the upper half the new ones: on places 0-15 those of the
+// piece on its old square, on 32-47 on its new one, and on 16-31 those of a piece that is
+// captured there. Then the threats of sliders through the squares, one for each line: on 48-51
+// those that are opened by the piece leaving, on 16-19 those that end in front of its new square.
 struct ThreatVectors {
-    __m512i from = _mm512_setzero_si512(), to = from, pieces = from;
-    int     count = 0;
+    __m512i from, to, pieces;
+    u64     valid;
 
-    ThreatVectors() = default;
+    struct Places {
+        std::array<u8, 64> neighbour{}, middle{};
 
-    // Those of the piece pc on s against the pieces on the marked squares
-    ThreatVectors(__m512i squares, __m512i board, u64 br, Piece pc, Square s) :
-        from(_mm512_set1_epi8(char(s))),
-        to(_mm512_maskz_compress_epi8(br, squares)),
-        pieces(outgoing(board, br, pc)),
-        count(popcount(br)) {}
+        // Bytes 0-15 and 16-31: the surroundings of the old and of the new square, 32 and 33: these
+        // two squares, 63: nothing
+        constexpr explicit Places(bool capture) {
+            for (int i = 0; i < 64; ++i)
+            {
+                const bool contacts = i < 16 || (i >= 32 && i < 48) || (capture && i < 32);
+                const bool line     = !contacts && i % 16 < 4;
+                const int  around   = i < 16 || i >= 48 ? 0 : 16;
 
-    void add_outgoing(__m512i squares, __m512i board, u64 br, Piece pc, Square s) {
-        const u64 rest = next(br);
+                neighbour[i] = u8(contacts ? around + i % 16
+                                  : line   ? around + 2 * (i % 16) + 9
+                                           : 63);
+                middle[i] = u8(contacts ? 32 + around / 16 : line ? around + 2 * (i % 16) + 1 : 63);
+            }
+        }
+    };
 
-        from   = _mm512_mask_set1_epi8(from, rest, char(s));
-        to     = _mm512_mask_expand_epi8(to, rest, _mm512_maskz_compress_epi8(br, squares));
-        pieces = _mm512_mask_expand_epi8(pieces, rest, outgoing(board, br, pc));
-    }
+    // All places but those of the line on which the piece moves: what stands on both of its ends
+    // sees each other through the piece before and after the move. If a piece is captured, it is
+    // the end of this line.
+    static constexpr auto OtherLines = [] {
+        std::array<std::array<u64, 9>, 2> places{};
+        for (int line = 0; line < 8; ++line)
+        {
+            places[false][line] = ~(0x0001000000010000ULL << line % 4);
+            places[true][line] =
+              ~((0x0001000000000000ULL << line % 4) | (0x20000ULL << 2 * ((line + 4) % 8)));
+        }
+        places[false][8] = places[true][8] = ~0ULL;
+        return places;
+    }();
 
-    // Those of the pieces on the marked squares against the piece pc on s
-    void add_incoming(__m512i squares, __m512i board, u64 br, Piece pc, Square s) {
-        const u64     rest      = next(br);
-        const __m512i attackers = _mm512_slli_epi16(_mm512_maskz_compress_epi8(br, board), 4);
+    ThreatVectors(__m512i                       board,
+                  const Geometry::Surroundings& before,
+                  const Geometry::Surroundings& after,
+                  Square                        fromSq,
+                  Square                        toSq,
+                  Piece                         pc,
+                  Piece                         captured,
+                  u64                           places) {
+        using Geometry::Contacts;
 
-        from   = _mm512_mask_expand_epi8(from, rest, _mm512_maskz_compress_epi8(br, squares));
-        to     = _mm512_mask_set1_epi8(to, rest, char(s));
-        pieces = _mm512_mask_expand_epi8(pieces, rest,
-                                         _mm512_or_si512(attackers, _mm512_set1_epi8(char(pc))));
-    }
+        static constexpr Places AllPlaces[2] = {Places(false), Places(true)};
 
-    // Those of sliders through the square in the middle against the pieces behind it
-    void add_sliders(__m512i squares, __m512i board, u64 sliders, u64 victims) {
-        assert(popcount(victims) == popcount(sliders) && popcount(victims) <= 8);
+        const auto load = [](const auto& a) {
+            return _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.data()));
+        };
+        const auto join = [](__m128i a, __m128i b) {
+            return _mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1);
+        };
+        const auto rules = [&](auto member) {
+            const __m128i own = load(Contacts[pc].*member);
+            return _mm512_inserti64x4(
+              _mm512_castsi256_si512(join(own, load(Contacts[captured].*member))),
+              join(own, load(Contacts[NO_PIECE].*member)), 1);
+        };
 
-        const auto    flip      = [](__m512i v) { return _mm512_shuffle_i64x2(v, v, 0b01001110); };
-        const u64     rest      = next(sliders);
-        const __m512i attackers = _mm512_slli_epi16(_mm512_maskz_compress_epi8(sliders, board), 4);
+        const __m512i squares =
+          _mm512_inserti32x4(_mm512_zextsi256_si512(join(before.squares, after.squares)),
+                             _mm_cvtsi32_si128(int(fromSq) | int(toSq) << 8), 2);
+        const __m512i bits      = _mm512_zextsi256_si512(join(before.bits, after.bits));
+        const auto&   at        = AllPlaces[captured != NO_PIECE];
+        const __m512i neighbour = _mm512_loadu_si512(at.neighbour.data());
+        const __m512i middle    = _mm512_loadu_si512(at.middle.data());
 
-        from = _mm512_mask_expand_epi8(from, rest, _mm512_maskz_compress_epi8(sliders, squares));
-        to = _mm512_mask_expand_epi8(to, rest, _mm512_maskz_compress_epi8(victims, flip(squares)));
-        pieces = _mm512_mask_expand_epi8(
-          pieces, rest,
-          _mm512_or_si512(attackers, _mm512_maskz_compress_epi8(victims, flip(board))));
-    }
+        const __m512i neighbourBits = _mm512_permutexvar_epi8(neighbour, bits);
+        const __m512i middleBits    = _mm512_permutexvar_epi8(middle, bits);
+        const __m512i any           = rules(&Geometry::ContactBits::any);
+        const __m512i outgoing      = rules(&Geometry::ContactBits::outgoing);
 
-   private:
-    static __m512i outgoing(__m512i board, u64 br, Piece pc) {
-        return _mm512_or_si512(_mm512_maskz_compress_epi8(br, board),
-                               _mm512_set1_epi8(char(pc << 4)));
-    }
+        // On the places of the lines: whether the neighbour or the middle, which is the other end
+        // there, is a slider or a queen
+        const u64 neighbourAny    = _mm512_test_epi8_mask(neighbourBits, any);
+        const u64 neighbourQueen  = _mm512_test_epi8_mask(neighbourBits, outgoing);
+        const u64 middleAny       = _mm512_test_epi8_mask(middleBits, any);
+        const u64 middleQueen     = _mm512_test_epi8_mask(middleBits, outgoing);
+        const u64 neighbourExists = _mm512_test_epi8_mask(neighbourBits, neighbourBits);
+        const u64 middleExists    = _mm512_test_epi8_mask(middleBits, middleBits);
+        const u64 lines = captured != NO_PIECE ? 0x000F000000000000ULL : 0x000F0000000F0000ULL;
 
-    // All places behind the last threat
-    u64 next(u64 br) {
-        assert(count < 64);
-        const u64 rest = ~u64(0) << count;
-        count += popcount(br);
-        return rest;
+        valid = ((neighbourAny & (middleExists | ~lines)) | (middleAny & neighbourExists)) & places;
+
+        // A queen is never the victim of another slider
+        const u64 attacks = (neighbourQueen & ~lines) | middleQueen | (middleAny & ~neighbourQueen);
+
+        const __m512i neighbourSquares = _mm512_permutexvar_epi8(neighbour, squares);
+        const __m512i middleSquares    = _mm512_permutexvar_epi8(middle, squares);
+        const __m512i neighbours       = _mm512_permutexvar_epi8(neighbourSquares, board);
+        const __m512i middles = _mm512_mask_set1_epi8(_mm512_permutexvar_epi8(middleSquares, board),
+                                                      0x0000FFFF00000000ULL, char(pc));
+
+        from = _mm512_maskz_compress_epi8(
+          valid, _mm512_mask_blend_epi8(attacks, neighbourSquares, middleSquares));
+        to = _mm512_maskz_compress_epi8(
+          valid, _mm512_mask_blend_epi8(attacks, middleSquares, neighbourSquares));
+        pieces = _mm512_maskz_compress_epi8(
+          valid, _mm512_or_si512(
+                   _mm512_slli_epi16(_mm512_mask_blend_epi8(attacks, neighbours, middles), 4),
+                   _mm512_mask_blend_epi8(attacks, middles, neighbours)));
     }
 };
 
@@ -1382,109 +1433,51 @@ __m512i with_piece(__m512i board, Square s, Piece pc) {
     return _mm512_mask_blend_epi8(square_bb(s), board, _mm512_set1_epi8(pc));
 }
 
-// The board as seen from a square
-struct View {
-    __m512i squares, pieces, pbit;
-    u64     closest;
-
-    View(__m512i board, Square s) {
-        using namespace Geometry;
-
-        squares = rayspace_permutation_for(s);
-        pieces  = permute_board(squares, board);
-        pbit    = convert_pieces_to_pbit(squares, pieces);
-        closest = find_closest(pbit);
-    }
-
-    // None for kings
-    u64 outgoing(Piece pc, u64 mask = ~u64(0)) const {
-        return Geometry::outgoing_threats(pc, pbit, closest & mask);
-    }
-    u64 incoming(Piece pc, u64 mask = ~u64(0)) const {
-        return Geometry::incoming_threats(pc, pbit, closest & mask);
-    }
-
-    // Sliders and their victims on the other side of the square
-    std::pair<u64, u64> discoveries(u64 mask = ~u64(0)) const {
-        using namespace Geometry;
-
-        const u64 seen        = closest & mask;
-        const u64 victims     = ray_flip(seen & non_king(pbit) & 0xFEFEFEFEFEFEFEFE);
-        const u64 sliders     = find_sliders(pbit, seen);
-        const u64 discoveries = ray_fill(victims) & ray_fill(sliders);
-
-        return {sliders & discoveries, victims & discoveries};
-    }
-};
-
 // The general form for the rare kinds of moves, in the steps in which the move changes the board
-struct ThreatSteps {
+sf_never_inline void
+compute_dirty_threats_in_steps(const DirtyPiece& dp, __m512i board, DirtyThreats& dts) {
     ValueList<std::array<u8, 3>, DirtyThreats::MaxSize> lists[2];
 
-    void append(const ThreatVectors& v, bool add) {
+    const auto step = [&](Piece pc, Piece captured, Square s, u64 places) {
+        const Geometry::Surroundings around(board, s);
+        const ThreatVectors          v(board, around, around, s, s, pc, captured, places);
+
         alignas(64) std::array<u8, 64> from, to, pieces;
         _mm512_store_si512(from.data(), v.from);
         _mm512_store_si512(to.data(), v.to);
         _mm512_store_si512(pieces.data(), v.pieces);
-        for (int i = 0; i < v.count; ++i)
-            lists[add].push_back({from[i], to[i], pieces[i]});
-    }
+        for (int i = 0; i < popcount(v.valid); ++i)
+            lists[i >= popcount(u32(v.valid))].push_back({from[i], to[i], pieces[i]});
+    };
+    const auto remove = [&](Piece pc, Square s) {
+        step(pc, NO_PIECE, s, 0xFFFF00000000FFFFULL);
+        board = with_piece(board, s, NO_PIECE);
+    };
+    const auto put = [&](Piece pc, Square s) {
+        step(pc, NO_PIECE, s, 0x0000FFFFFFFF0000ULL);
+        board = with_piece(board, s, pc);
+    };
 
-    void change(const View& view, Piece pc, Square s, bool add) {
-        ThreatVectors v(view.squares, view.pieces, view.outgoing(pc), pc, s);
-        v.add_incoming(view.squares, view.pieces, view.incoming(pc), pc, s);
-        append(v, add);
-    }
-
-    // The piece pc on s appears or disappears, with everything else as on the board
-    void put(__m512i board, Piece pc, Square s, bool add) {
-        const View view(board, s);
-        const auto [sliders, victims] = view.discoveries();
-        ThreatVectors v;
-        v.add_sliders(view.squares, view.pieces, sliders, victims);
-        change(view, pc, s, add);
-        append(v, !add);
-    }
-};
-
-sf_never_inline void
-compute_dirty_threats_in_steps(const DirtyPiece& dp, __m512i board, DirtyThreats& dts) {
     const bool castling = dp.to != SQ_NONE && dp.add_sq != SQ_NONE;
 
-    ThreatSteps steps;
+    remove(dp.pc, dp.from);
 
-    steps.put(board, dp.pc, dp.from, false);
-    board = with_piece(board, dp.from, NO_PIECE);
-
+    // A piece is captured and another one stands there at once
     if (!castling && dp.remove_sq == (dp.to != SQ_NONE ? dp.to : dp.add_sq))
-    {
-        // A piece is captured and another one stands there at once
-        const View  view(board, dp.remove_sq);
-        const Piece pc = dp.to != SQ_NONE ? dp.pc : dp.add_pc;
-        steps.change(view, dp.remove_pc, dp.remove_sq, false);
-        steps.change(view, pc, dp.remove_sq, true);
-    }
+        step(dp.to != SQ_NONE ? dp.pc : dp.add_pc, dp.remove_pc, dp.remove_sq,
+             0x0000FFFFFFFF0000ULL);
     else
     {
         if (dp.remove_sq != SQ_NONE)  // En passant and castling
-        {
-            steps.put(board, dp.remove_pc, dp.remove_sq, false);
-            board = with_piece(board, dp.remove_sq, NO_PIECE);
-        }
+            remove(dp.remove_pc, dp.remove_sq);
         if (dp.to != SQ_NONE)
-        {
-            board = with_piece(board, dp.to, dp.pc);
-            steps.put(board, dp.pc, dp.to, true);
-        }
+            put(dp.pc, dp.to);
         if (dp.add_sq != SQ_NONE)  // Castling and promotions
-        {
-            board = with_piece(board, dp.add_sq, dp.add_pc);
-            steps.put(board, dp.add_pc, dp.add_sq, true);
-        }
+            put(dp.add_pc, dp.add_sq);
     }
 
     dts.count = 0;
-    for (const auto& list : steps.lists)
+    for (const auto& list : lists)
     {
         dts.removed = dts.count;
         for (const auto& [from, to, pieces] : list)
@@ -1512,60 +1505,15 @@ void compute_dirty_threats(Dirties& dirties) {
     if (dp.add_sq != SQ_NONE || (dp.remove_sq != SQ_NONE && dp.remove_sq != dp.to))
         return compute_dirty_threats_in_steps(dp, board, dts);
 
-    const View src(board, dp.from);
-    const u64  srcOutgoing = src.outgoing(dp.pc);
-    const u64  srcIncoming = src.incoming(dp.pc);
+    const Geometry::Surroundings before(board, dp.from);
+    const Geometry::Surroundings after(with_piece(board, dp.from, NO_PIECE), dp.to);
 
-    ThreatVectors v(src.squares, src.pieces, srcOutgoing, dp.pc, dp.from);
+    const Piece         captured = dp.remove_sq != SQ_NONE ? dp.remove_pc : NO_PIECE;
+    const ThreatVectors v(board, before, after, dp.from, dp.to, dp.pc, captured,
+                          ThreatVectors::OtherLines[captured != NO_PIECE][before.line_to(dp.to)]);
 
-    if (dp.remove_sq == SQ_NONE)  // To an empty square
-    {
-        const View dst(with_piece(board, dp.from, NO_PIECE), dp.to);
-        const u64  dstOutgoing = dst.outgoing(dp.pc);
-        const u64  dstIncoming = dst.incoming(dp.pc);
-
-        const auto [srcSliders, srcVictims] =
-          src.discoveries(Geometry::exclusion_mask(src.squares, dp.to));
-        const auto [dstSliders, dstVictims] =
-          dst.discoveries(Geometry::exclusion_mask(dst.squares, dp.from));
-
-        // At most (8 + 16) * 2 + 8 + 8 = 64
-        v.add_incoming(src.squares, src.pieces, srcIncoming, dp.pc, dp.from);
-        v.add_sliders(dst.squares, dst.pieces, dstSliders, dstVictims);
-        dts.removed = v.count;
-        v.add_outgoing(dst.squares, dst.pieces, dstOutgoing, dp.pc, dp.to);
-        v.add_incoming(dst.squares, dst.pieces, dstIncoming, dp.pc, dp.to);
-        v.add_sliders(src.squares, src.pieces, srcSliders, srcVictims);
-    }
-    else  // Capture
-    {
-        // Nothing is said about threats between other pieces along the line of the move: they
-        // would come up with the piece leaving and go with the captured one
-        const View dst(with_piece(board, dp.from, NO_PIECE), dp.to);
-        const u64  mask        = Geometry::exclusion_mask(dst.squares, dp.from);
-        const u64  oldOutgoing = dst.outgoing(dp.remove_pc, mask);
-        const u64  oldIncoming = dst.incoming(dp.remove_pc, mask);
-        const u64  newOutgoing = dst.outgoing(dp.pc);
-        const u64  newIncoming = dst.incoming(dp.pc);
-
-        if (popcount(srcOutgoing) + popcount(srcIncoming) + popcount(oldOutgoing)
-              + popcount(oldIncoming) + popcount(newOutgoing) + popcount(newIncoming)
-            > 56)
-            return compute_dirty_threats_in_steps(dp, board, dts);
-
-        const auto [srcSliders, srcVictims] =
-          src.discoveries(Geometry::exclusion_mask(src.squares, dp.to));
-
-        v.add_incoming(src.squares, src.pieces, srcIncoming, dp.pc, dp.from);
-        v.add_outgoing(dst.squares, dst.pieces, oldOutgoing, dp.remove_pc, dp.to);
-        v.add_incoming(dst.squares, dst.pieces, oldIncoming, dp.remove_pc, dp.to);
-        dts.removed = v.count;
-        v.add_outgoing(dst.squares, dst.pieces, newOutgoing, dp.pc, dp.to);
-        v.add_incoming(dst.squares, dst.pieces, newIncoming, dp.pc, dp.to);
-        v.add_sliders(src.squares, src.pieces, srcSliders, srcVictims);
-    }
-
-    dts.count = v.count;
+    dts.removed = popcount(u32(v.valid));
+    dts.count   = popcount(v.valid);
     _mm512_store_si512(dts.from.data(), v.from);
     _mm512_store_si512(dts.to.data(), v.to);
     _mm512_store_si512(dts.pieces.data(), v.pieces);
