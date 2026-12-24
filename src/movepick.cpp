@@ -864,6 +864,8 @@ good_capture:
     }
 }
 
+bool MovePicker::from_the_back() const { return stage >= BAD_CAPTURE && stage <= BAD_REST; }
+
 void MovePicker::skip_quiet_moves(bool skip) { skipQuiets |= skip; }
 
 }  // namespace Stockfish

@@ -58,6 +58,7 @@ class MovePicker {
     MovePicker(const Position&, Move, int, const CapturePieceToHistory*);
     Move next_move();
     void skip_quiet_moves(bool skip);
+    bool from_the_back() const;  // the last move was a losing capture or a poor quiet move
 #if defined(USE_NEON)
     Move peek() const;
 #endif

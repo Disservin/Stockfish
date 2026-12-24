@@ -1145,6 +1145,9 @@ Value Search::Worker::search(
             && (ss - 1)->currentMove.type_of() != PROMOTION)
             sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << evalDiff * 14;
     }
+    if ((ss - 1)->currentMove.is_ok() && !(ss - 1)->inCheck && priorCapture && !excludedMove
+        && prevSq != SQ_NONE)
+        *(ss - 1)->captureEntry << std::clamp(-staticEvalDiff - 60, -200, 200) * 5;
 
 
     // Step 8. Razoring
@@ -1700,7 +1703,8 @@ moves_loop:  // When in check, search starts here
 
             if (value + inc > alpha)
             {
-                bestMove = move;
+                bestMove            = move;
+                ss->bestFromTheBack = mp.from_the_back();
 
                 // Update PV even in fail-high case
                 if (PvNode && !rootNode)
@@ -1818,10 +1822,10 @@ moves_loop:  // When in check, search starts here
                        moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
                        unadjustedStaticEval, tt.generation());
 
-    // Adjust correction history if the best move is not a capture and
+    // Adjust correction history if the best move is not a capture that holds its material and
     // the error direction matches whether we are above/below bounds.
-    if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
-        && (bestValue > ss->staticEval) == bool(bestMove))
+    if (!ss->inCheck && (bestValue > ss->staticEval) == bool(bestMove)
+        && !(bestMove && pos.capture(bestMove) && pos.see_ge(bestMove, 0)))
     {
         auto bonus =
           std::clamp(divide<128>(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19)),
@@ -2139,9 +2143,12 @@ void update_all_stats(const Position& pos,
     CapturePieceToHistory& captureHistory = workerThread.captureHistory;
     const Bitboard         threats        = pos.threats_by(ALL_PIECES);
 
-    int bonus = std::min(133 * depth - 85, 1379) + 378 * (bestMove == ttMove)
-              + divide<1024>(38 * (ss - 1)->statScore);
+    int bonus = std::min(133 * depth - 85, 1379)
+              + std::max(378 * (bestMove == ttMove) + divide<1024>(38 * (ss - 1)->statScore), 0);
     int malus = std::min(968 * depth - 235, 2244);
+
+    // A best move that came from the back of the order teaches more
+    bonus += 600 * ss->bestFromTheBack;
 
     // Important: don't remove the cast to a 64-bit number else the multiplication
     // can overflow on 32-bit platforms which would change the bench signature
@@ -2183,15 +2190,15 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
     static constexpr std::array<ConthistBonus, 5> conthist_bonuses = {
       {{1, 511}, {2, 345}, {3, 151}, {4, 257}, {6, 203}}};
 
-    // Multipliers for positive history consistency
-    static constexpr int CMHCMultipliers[] = {95, 98, 113, 108, 123, 119};
-    int                  positiveCount     = 0;
-
     // All threads write to these entries, so that they are often in the cache of another core.
     // Ask for every one of them before the first is worked on, then the waits overlap.
     for (const auto [i, weight] : conthist_bonuses)
         if (i <= 2 || !ss->inCheck)
             prefetch(&(*(ss - i)->continuationHistory)[pc][to]);
+
+    // Multipliers for positive history consistency
+    constexpr int CMHCMultipliers[] = {95, 98, 113, 108, 123, 119};
+    int           positiveCount     = 0;
 
     for (const auto [i, weight] : conthist_bonuses)
     {
