@@ -2187,6 +2187,12 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
     static constexpr int CMHCMultipliers[] = {95, 98, 113, 108, 123, 119};
     int                  positiveCount     = 0;
 
+    // All threads write to these entries, so that they are often in the cache of another core.
+    // Ask for every one of them before the first is worked on, then the waits overlap.
+    for (const auto [i, weight] : conthist_bonuses)
+        if (i <= 2 || !ss->inCheck)
+            prefetch(&(*(ss - i)->continuationHistory)[pc][to]);
+
     for (const auto [i, weight] : conthist_bonuses)
     {
         // Only update the first 2 continuation histories if we are in check
@@ -2209,17 +2215,21 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
 void update_quiet_histories(
   const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus) {
 
-    Color us = pos.side_to_move();
+    const Color  us        = pos.side_to_move();
+    const Piece  pc        = pos.moved_piece(move);
+    const Square to        = move.to_sq();
+    auto&        pawnEntry = workerThread.sharedHistory.pawn_entry(pos)[pc][to];
+
+    prefetch(&pawnEntry);  // Belongs to all threads, too
+
     workerThread.mainHistory[us][move.raw()] << bonus;  // Untuned to prevent duplicate effort
 
     if (ss->ply < LOW_PLY_HISTORY_SIZE)
         workerThread.lowPlyHistory[ss->ply][move.raw()] << divide<1024>(bonus * 734);
 
-    update_continuation_histories(ss, pos.moved_piece(move), move.to_sq(),
-                                  divide<1024>(bonus * 795));
+    update_continuation_histories(ss, pc, to, divide<1024>(bonus * 795));
 
-    workerThread.sharedHistory.pawn_entry(pos)[pos.moved_piece(move)][move.to_sq()]
-      << divide<1024>(bonus * (bonus > -5 ? 1056 : 423));
+    pawnEntry << divide<1024>(bonus * (bonus > -5 ? 1056 : 423));
 }
 }
 
