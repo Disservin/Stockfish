@@ -330,8 +330,9 @@ Search::Worker::Worker(SharedState&                   sharedState,
                        NumaReplicatedAccessToken      token) :
     // Unpack the SharedState struct into member variables
     sharedHistory(sharedState.sharedHistories.at(token.get_numa_index())),
-    continuationHistory(sharedHistory.continuation_block(numaThreadId).table),
     continuationCorrectionHistory(sharedHistory.continuation_block(numaThreadId).corrections),
+    moveHistories(&sharedHistory),
+    continuationHistory(&sharedHistory.continuation_block(numaThreadId).table),
     threads(sharedState.threads),
     tt(sharedState.tt),
     network(sharedState.network),
@@ -341,6 +342,7 @@ Search::Worker::Worker(SharedState&                   sharedState,
     numaTotal(numaTotalThreads),
     numaAccessToken(token),
     options(sharedState.options),
+    sharedHistories(sharedState.sharedHistories),
     localNetwork(&network[token]),
     refreshTable(*localNetwork) {
     clear();
@@ -349,6 +351,24 @@ Search::Worker::Worker(SharedState&                   sharedState,
 void Search::Worker::ensure_network_replicated() {
     // Access once to force lazy initialization, avoiding initialization during search
     localNetwork = &network.nearest(numaAccessToken, true);
+}
+
+// The OS may have moved a thread that is not bound, to another node or to another L3 cache, where
+// other histories of moves are at home
+void Search::Worker::follow_cpu() {
+    if (threads.caches)
+    {
+        const usize total = threads.caches->num_numa_nodes();
+        const usize cache = threads.caches->current_node(total);
+
+        if (cache < total)
+        {
+            moveHistories       = &sharedHistories.at(cache % threads.historySets);
+            continuationHistory = &moveHistories->continuation_block(numaThreadIdx).table;
+        }
+    }
+
+    localNetwork = &network.nearest(numaAccessToken, false);
 }
 
 void Search::Worker::start_searching() {
@@ -454,8 +474,6 @@ bool Search::Worker::iterative_deepening() {
 
     for (int i = 7; i > 0; --i)
     {
-        (ss - i)->continuationHistory =
-          &continuationHistory[0][0][NO_PIECE][0];  // Use as a sentinel
         (ss - i)->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
         (ss - i)->staticEval                    = VALUE_NONE;
         (ss - i)->singular                      = false;
@@ -492,8 +510,11 @@ bool Search::Worker::iterative_deepening() {
     {
         rootDepth++;
 
-        // The OS may have moved a thread that is not bound to another node
-        localNetwork = &network.nearest(numaAccessToken, false);
+        follow_cpu();
+
+        for (int i = 7; i > 0; --i)
+            (ss - i)->continuationHistory =
+              &(*continuationHistory)[0][0][NO_PIECE][0];  // Use as a sentinel
 
         // Do not tune these values. They are not intended for playing strength.
         int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
@@ -826,17 +847,17 @@ void Search::Worker::do_move(
     ++nodes;
 
     Dirties& dirties = accumulatorStack.push(pos);
-    pos.do_move(move, givesCheck, dirties, &sharedHistory);
+    pos.do_move(move, givesCheck, dirties, moveHistories, &sharedHistory);
 
     ss.currentMove                   = move;
-    ss.continuationHistory           = &continuationHistory[ss.inCheck][capture][pc][to];
+    ss.continuationHistory           = &(*continuationHistory)[ss.inCheck][capture][pc][to];
     ss.continuationCorrectionHistory = &continuationCorrectionHistory[pc][to];
 }
 
 void Search::Worker::do_null_move(Position& pos, Stack* const ss) {
     pos.do_null_move();
     ss->currentMove                   = Move::null();
-    ss->continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
+    ss->continuationHistory           = &(*continuationHistory)[0][0][NO_PIECE][0];
     ss->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
 }
 
@@ -853,22 +874,32 @@ void Search::Worker::clear() {
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
-    // Each thread clears its part of the dynamically-sized shared histories.
-    // The first threads of each NUMA node initialize a block of continuation histories each.
-    sharedHistory.correctionHistory.clear_range(-5, numaThreadIdx, numaTotal);
-    sharedHistory.pawnHistory.clear_range(-1292, numaThreadIdx, numaTotal);
-
-    if (numaThreadIdx < sharedHistory.continuationHistoryParts)
+    // Each thread clears its part of the dynamically-sized shared histories of its node, and some
+    // of the blocks of continuation histories.
+    for (usize set = 0; set < threads.historySets; ++set)
     {
-        for (bool inCheck : {false, true})
-            for (StatsType c : {NoCaptures, Captures})
-                for (auto& to : continuationHistory[inCheck][c])
-                    for (auto& h : to)
-                        h.fill(-553);
+        auto& histories = sharedHistories.at(numaAccessToken.get_numa_index() + set);
 
-        for (auto& to : continuationCorrectionHistory)
-            for (auto& h : to)
-                h.fill(5);
+        histories.correctionHistory.clear_range(-5, numaThreadIdx, numaTotal);
+        histories.pawnHistory.clear_range(-1292, numaThreadIdx, numaTotal);
+
+        for (usize part = 0; part < histories.continuationHistoryParts; ++part)
+        {
+            if ((set + part) % numaTotal != numaThreadIdx)
+                continue;
+
+            auto& block = histories.continuation_block(part);
+
+            for (bool inCheck : {false, true})
+                for (StatsType c : {NoCaptures, Captures})
+                    for (auto& to : block.table[inCheck][c])
+                        for (auto& h : to)
+                            h.fill(-553);
+
+            for (auto& to : block.corrections)
+                for (auto& h : to)
+                    h.fill(5);
+        }
     }
 
     ttMoveHistory = -40;
@@ -1143,7 +1174,7 @@ Value Search::Worker::search(
         mainHistory[~us][(ss - 1)->currentMove.raw()] << evalDiff * 10;
         if (!ttHit && type_of(pos.piece_on(prevSq)) != PAWN
             && (ss - 1)->currentMove.type_of() != PROMOTION)
-            sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << evalDiff * 14;
+            moveHistories->pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << evalDiff * 14;
     }
     if ((ss - 1)->currentMove.is_ok() && !(ss - 1)->inCheck && priorCapture && !excludedMove
         && prevSq != SQ_NONE)
@@ -1304,7 +1335,7 @@ moves_loop:  // When in check, search starts here
         return probCutBeta;
 
     MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory,
-                  &sharedHistory, ss);
+                  moveHistories, ss);
 
     value = bestValue;
 
@@ -1393,7 +1424,7 @@ moves_loop:  // When in check, search starts here
                 int history =
                   divide<1024>(961 * (*(ss - 1)->continuationHistory)[movedPiece][move.to_sq()]
                                + 923 * (*(ss - 2)->continuationHistory)[movedPiece][move.to_sq()]
-                               + 1012 * sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()]);
+                               + 1012 * moveHistories->pawn_entry(pos)[movedPiece][move.to_sq()]);
 
                 // Continuation history based pruning
                 if (history < -4346 * depth)
@@ -1793,7 +1824,7 @@ moves_loop:  // When in check, search starts here
 
             if (type_of(pos.piece_on(prevSq)) != PAWN
                 && (ss - 1)->currentMove.type_of() != PROMOTION)
-                sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq]
+                moveHistories->pawn_entry(pos)[pos.piece_on(prevSq)][prevSq]
                   << divide<8192>(scaledBonus * 329);
         }
     }
@@ -1944,7 +1975,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     // to search the moves. We presently use two stages of move generator in
     // quiescence search: captures, or evasions only when in check.
     MovePicker mp(pos, ttData.move, DEPTH_QS, &mainHistory, &lowPlyHistory, &captureHistory,
-                  &sharedHistory, ss);
+                  moveHistories, ss);
 
     // Step 5. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -2227,7 +2258,7 @@ void update_quiet_histories(
     const Color  us        = pos.side_to_move();
     const Piece  pc        = pos.moved_piece(move);
     const Square to        = move.to_sq();
-    auto&        pawnEntry = workerThread.sharedHistory.pawn_entry(pos)[pc][to];
+    auto&        pawnEntry = workerThread.moveHistories->pawn_entry(pos)[pc][to];
 
     prefetch(&pawnEntry);  // Belongs to all threads, too
 

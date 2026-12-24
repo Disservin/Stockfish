@@ -149,8 +149,11 @@ class Position {
 
     // Doing and undoing moves
     void do_move(Move m);
-    void
-    do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* worker = nullptr);
+    void do_move(Move                   m,
+                 bool                   givesCheck,
+                 Dirties&               dirties,
+                 const SharedHistories* moveHistories = nullptr,
+                 const SharedHistories* corrections   = nullptr);
     void undo_move(Move m);
     void do_null_move();
     void undo_null_move();

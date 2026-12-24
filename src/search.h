@@ -309,6 +309,7 @@ class Worker {
     bool is_mainthread() const { return threadIdx == 0; }
 
     void ensure_network_replicated();
+    void follow_cpu();
 
     // Public because they need to be updatable by the stats
     ButterflyHistory mainHistory;
@@ -317,9 +318,12 @@ class Worker {
     CapturePieceToHistory captureHistory;
 
     alignas(64) TTMoveHistory ttMoveHistory;
-    SharedHistories& sharedHistory;
-    ContinuationHistory (&continuationHistory)[2][2];
+    SharedHistories&               sharedHistory;
     ContinuationCorrectionHistory& continuationCorrectionHistory;
+
+    // The set of the L3 cache on which the thread runs, for the histories of moves
+    SharedHistories* moveHistories;
+    ContinuationHistory (*continuationHistory)[2][2];
 
    private:
     bool iterative_deepening();
@@ -384,6 +388,9 @@ class Worker {
     NumaReplicatedAccessToken numaAccessToken;
 
     const OptionsMap& options;
+
+    // The sets of shared histories, by NUMA node or, if the threads are not bound, by L3 cache
+    std::map<NumaIndex, SharedHistories>& sharedHistories;
 
     // The replica nearest to this thread, so that evaluate() needs no lookup
     const Eval::NNUE::Network* localNetwork;

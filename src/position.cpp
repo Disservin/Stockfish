@@ -892,7 +892,11 @@ bool Position::gives_special_check(Move m) const {
 // to a StateInfo object. The move is assumed to be legal.
 // If a pointer to the shared histories is passed, their entries for the
 // new position will be prefetched.
-void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* history) {
+void Position::do_move(Move                   m,
+                       bool                   givesCheck,
+                       Dirties&               dirties,
+                       const SharedHistories* moveHistories,
+                       const SharedHistories* corrections) {
 
     assert(m.is_ok());
 
@@ -1102,13 +1106,13 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     // Switch side before prefetching to get correct history entries
     sideToMove = ~sideToMove;
 
-    if (history)
+    if (moveHistories)
     {
-        prefetch(&history->pawn_entry(*this)[pc][to]);
-        prefetch(&history->pawn_correction_entry(*this));
-        prefetch(&history->minor_piece_correction_entry(*this));
-        prefetch(&history->nonpawn_correction_entry<WHITE>(*this));
-        prefetch(&history->nonpawn_correction_entry<BLACK>(*this));
+        prefetch(&moveHistories->pawn_entry(*this)[pc][to]);
+        prefetch(&corrections->pawn_correction_entry(*this));
+        prefetch(&corrections->minor_piece_correction_entry(*this));
+        prefetch(&corrections->nonpawn_correction_entry<WHITE>(*this));
+        prefetch(&corrections->nonpawn_correction_entry<BLACK>(*this));
     }
 
     // Move the piece. The tricky Chess960 castling is handled earlier

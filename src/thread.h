@@ -24,6 +24,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "memory.h"
@@ -155,6 +156,11 @@ class ThreadPool {
     void ensure_network_replicated();
 
     std::atomic_bool stop, increaseDepth;
+
+    // The L3 caches on which threads that are not bound can run, if there are several of them, and
+    // the number of sets of shared histories: one for every such cache, else one for every node
+    std::optional<NumaConfig> caches;
+    usize                     historySets = 1;
 
     auto cbegin() const noexcept { return threads.cbegin(); }
     auto begin() noexcept { return threads.begin(); }
