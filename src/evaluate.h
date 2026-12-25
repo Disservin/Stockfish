@@ -50,7 +50,7 @@ constexpr bool uses_other_nets(usize threadCount) { return threadCount >= 4; }
 // The time of a search is cut into slices, and NetOfSlice names the net of eight of them in turn:
 // 0 is the first one, 1 the second and so on. All threads change the net at the same time,
 // because two nets in one L3 cache push each other out. After a change the net has to come into the
-// cache, which costs every thread about 0.5 ms. The turn begins with the search and shows all nets
+// cache, which costs every thread about 0.2 ms. The turn begins with the search and shows all nets
 // within its first four slices, because many searches are short: at 60+0.6 with eight threads a
 // quarter is over after 0.4 s.
 constexpr TimePoint NetSlice      = 100;  // ms

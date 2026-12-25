@@ -348,8 +348,7 @@ Search::Worker::Worker(SharedState&                   sharedState,
     options(sharedState.options),
     sharedHistories(sharedState.sharedHistories),
     networks(sharedState.networks),
-    localNetwork(&(*networks[0])[token]),
-    refreshTable(*localNetwork) {
+    localNetwork(&(*networks[0])[token]) {
     clear();
 }
 
@@ -361,11 +360,11 @@ void Search::Worker::ensure_network_replicated() {
     localNetwork = &networks[currentNet]->nearest(numaAccessToken, true);
 }
 
-// Changes to another network. All that was computed with the one before is of no use then.
+// Changes to another network. The accumulators that were computed with the one before are of no use
+// then.
 void Search::Worker::change_network(int net) {
     currentNet   = net;
     localNetwork = &networks[net]->nearest(numaAccessToken, false);
-    refreshTable.clear(*localNetwork);
     accumulatorStack.forget();
 }
 
@@ -921,7 +920,9 @@ void Search::Worker::clear() {
 
     ttMoveHistory = -40;
 
-    refreshTable.clear((*networks[currentNet])[numaAccessToken]);
+    for (usize i = 0; i < refreshTables.size(); ++i)
+        refreshTables[i].clear((*networks[i])[numaAccessToken]);
+
     accumulatorStack.clear();
 }
 
@@ -2129,7 +2130,7 @@ Value Search::Worker::evaluate(const Position& pos) {
     if (const int net = threads.currentNet.load(std::memory_order_relaxed); net != currentNet)
         change_network(net);
 
-    return Eval::evaluate(*localNetwork, pos, accumulatorStack, refreshTable);
+    return Eval::evaluate(*localNetwork, pos, accumulatorStack, refreshTables[currentNet]);
 }
 
 namespace {

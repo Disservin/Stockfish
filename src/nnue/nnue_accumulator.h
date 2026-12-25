@@ -53,6 +53,9 @@ struct alignas(CacheLineSize) Accumulator {
 // This idea was first described by Luecx (author of Koivisto) and
 // is commonly referred to as "Finny Tables".
 struct AccumulatorCaches {
+    // To be cleared before the first use
+    AccumulatorCaches() = default;
+
     template<typename Network>
     AccumulatorCaches(const Network& network) {
         clear(network);

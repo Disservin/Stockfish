@@ -404,9 +404,10 @@ class Worker {
     // The replica nearest to this thread, so that evaluate() needs no lookup
     const Eval::NNUE::Network* localNetwork;
 
-    // Used by NNUE
-    Eval::NNUE::AccumulatorStack  accumulatorStack;
-    Eval::NNUE::AccumulatorCaches refreshTable;
+    // Used by NNUE. Every network has a refresh table of its own, which is still of use when the
+    // network comes back.
+    Eval::NNUE::AccumulatorStack                              accumulatorStack;
+    std::array<Eval::NNUE::AccumulatorCaches, Eval::NetCount> refreshTables;
 
     friend class Stockfish::ThreadPool;
     friend class SearchManager;
