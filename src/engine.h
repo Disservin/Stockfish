@@ -142,6 +142,7 @@ class Engine {
     };
     std::array<OtherNetwork, Eval::NetCount - 1> otherNetworks;
 
+    bool uses_other_networks() const;
     void load_other_network(OtherNetwork&);
 
     bool dirty;  // have histories and tt been modified since the last clear?

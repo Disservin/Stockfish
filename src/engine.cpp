@@ -142,6 +142,8 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "EvalFile", Option(EvalFileDefaultName, [this](const Option& o) {
           load_network(path_from_utf8(std::string(o)));
+          if (Eval::uses_other_nets(options["Threads"]))
+              resize_threads();
           return std::nullopt;
       }));
 
@@ -265,7 +267,7 @@ void Engine::resize_threads() {
     Search::Networks networks;
     networks.fill(&network);
 
-    if (Eval::uses_other_nets(options["Threads"]))
+    if (uses_other_networks())
         for (usize i = 0; i < otherNetworks.size(); ++i)
         {
             if (!otherNetworks[i].network)
@@ -322,7 +324,7 @@ void Engine::verify_network() const {
 
     verify(network, networkFile, "Network");
 
-    if (!Eval::uses_other_nets(options["Threads"]))
+    if (!uses_other_networks())
         return;
 
     for (const auto& other : otherNetworks)
@@ -389,6 +391,16 @@ void Engine::load_network(const std::filesystem::path& file) {
       [this, &file](NN::Network& network_) { network_.load(binaryDirectory, file, networkFile); });
     threads.ensure_network_replicated();
     threads.clear();
+}
+
+// The other networks stand beside the default first one, wherever it lies. Another one that was
+// chosen with EvalFile plays alone, unless a further option for a network is set, too.
+bool Engine::uses_other_networks() const {
+    bool others = networkFile.current.value_or("").filename() == networkFile.defaultName;
+    for (const auto& other : otherNetworks)
+        others |= std::string(options[other.file.option]) != other.file.defaultName;
+
+    return others && Eval::uses_other_nets(options["Threads"]);
 }
 
 void Engine::load_other_network(OtherNetwork& other) {
