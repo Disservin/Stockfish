@@ -1290,7 +1290,6 @@ Value Search::Worker::search(
         assert(probCutBeta < VALUE_INFINITE && probCutBeta > beta);
 
         MovePicker mp(pos, ttData.move, probCutBeta - ss->staticEval, &captureHistory);
-        Depth      baseDepth = std::max(depth - (improving ? 5 : 3), 0);
 
         while ((move = mp.next_move()) != Move::none())
         {
@@ -1306,7 +1305,9 @@ Value Search::Worker::search(
             // Perform a preliminary qsearch to verify that the move holds
             value = -qsearch<NonPV>(pos, ss + 1, -probCutBeta, -probCutBeta + 1);
 
-            // If the qsearch held, perform the regular search at lower depth
+            // If the qsearch held, perform the regular search at lower depth, one ply deeper for
+            // the hash move
+            Depth baseDepth    = std::max(depth - (improving ? 5 : 3) + (move == ttData.move), 0);
             Depth R            = std::clamp(divide<330>(value - probCutBeta), 0, baseDepth);
             Depth probCutDepth = baseDepth - R;
 
