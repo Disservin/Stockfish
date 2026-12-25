@@ -847,7 +847,8 @@ void Search::Worker::do_move(
     prefetch(&(*(&ss - 3)->continuationCorrectionHistory)[pc][to]);
     prefetch(&(*(&ss - 5)->continuationCorrectionHistory)[pc][to]);
 
-    ss.captureEntry = &capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
+    if (capture)
+        ss.captureEntry = &capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
 
     ++nodes;
 
@@ -2179,7 +2180,6 @@ void update_all_stats(const Position& pos,
                       Move            ttMove) {
 
     CapturePieceToHistory& captureHistory = workerThread.captureHistory;
-    const Bitboard         threats        = pos.threats_by(ALL_PIECES);
 
     int bonus = std::min(133 * depth - 85, 1379)
               + std::max(378 * (bestMove == ttMove) + divide<1024>(38 * (ss - 1)->statScore), 0);
@@ -2207,7 +2207,8 @@ void update_all_stats(const Position& pos,
     else
     {
         // Increase stats for the best move in case it was a capture move
-        capture_entry(captureHistory, pos, bestMove, threats) << divide<1024>(bonus * 1423);
+        capture_entry(captureHistory, pos, bestMove, pos.threats_by(ALL_PIECES))
+          << divide<1024>(bonus * 1423);
     }
 
     // Extra penalty for a quiet early move that was not a TT move in
@@ -2218,7 +2219,8 @@ void update_all_stats(const Position& pos,
 
     // Decrease stats for all non-best capture moves
     for (const Move move : capturesSearched)
-        capture_entry(captureHistory, pos, move, threats) << divide<1024>(-malus * 1380);
+        capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES))
+          << divide<1024>(-malus * 1380);
 }
 
 
