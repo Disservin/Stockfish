@@ -214,7 +214,7 @@ class Position {
     Color      sideToMove;
     bool       chess960;
     Dirties    scratchDirties;
-    u16        stateIdx;
+    u32        stateIdx;
     StateInfo* st;
     StateInfo  stateInfos[MAX_HIST];
 };
