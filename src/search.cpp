@@ -1504,11 +1504,14 @@ moves_loop:  // When in check, search starts here
 
             if (value < singularBeta)
             {
-                int corrValAdj   = divide<201447>(std::abs(correctionValue));
-                int doubleMargin = -2 + 191 * PvNode - 161 * !ttCapture - corrValAdj
-                                 - divide<32768>(383 * ttMoveHistory) - (ss->ply > rootDepth) * 37;
+                // Easier after a reduction
+                const int reduced      = 20 * std::max(priorReduction, 0);
+                int       corrValAdj   = divide<201447>(std::abs(correctionValue));
+                int       doubleMargin = -2 + 191 * PvNode - 161 * !ttCapture - corrValAdj
+                                 - divide<32768>(383 * ttMoveHistory) - (ss->ply > rootDepth) * 37
+                                 - reduced;
                 int tripleMargin = 70 + 267 * PvNode - 198 * !ttCapture + 79 * ss->ttPv - corrValAdj
-                                 - (ss->ply > rootDepth) * 42;
+                                 - (ss->ply > rootDepth) * 42 - reduced;
 
                 // Compare the size of the singular search tree with size expected for
                 // this depth, normalized by the typical spread at that depth.
