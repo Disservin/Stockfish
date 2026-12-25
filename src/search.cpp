@@ -1488,8 +1488,13 @@ moves_loop:  // When in check, search starts here
             && is_valid(ttData.value) && !is_decisive(ttData.value) && (ttData.bound & BOUND_LOWER)
             && ttData.depth >= depth - 3 && !is_shuffling(move, ss, pos) && !seekMate)
         {
-            Value singularBeta =
-              ttData.value - divide<1024>(947 * depth + 970 * (ss->ttPv && !PvNode) * depth);
+            int singularMargin = divide<1024>(947 * depth + 970 * (ss->ttPv && !PvNode) * depth);
+
+            // Smaller when the entry in the hash table is much deeper than this node
+            if (ttData.depth >= depth + 2)
+                singularMargin = divide<11>(singularMargin * 9);
+
+            Value singularBeta  = ttData.value - singularMargin;
             Depth singularDepth = (newDepth - 1) / 2;
 
             ss->excludedMove = move;
