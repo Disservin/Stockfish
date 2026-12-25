@@ -7,7 +7,7 @@ src/.stockfish*.cmd
 src/.stockfish*.cmd.tmp
 src/.depend
 src/temp_builds
-src/universal/network_dump.inc
+src/universal/network_dump*.inc
 
 # Built binary
 src/stockfish*

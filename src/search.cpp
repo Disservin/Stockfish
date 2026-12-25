@@ -340,7 +340,6 @@ Search::Worker::Worker(SharedState&                   sharedState,
     continuationHistory(&sharedHistory.continuation_block(numaThreadId).table),
     threads(sharedState.threads),
     tt(sharedState.tt),
-    network(sharedState.network),
     threadIdx(threadId),
     manager(std::move(sm)),
     numaThreadIdx(numaThreadId),
@@ -348,14 +347,26 @@ Search::Worker::Worker(SharedState&                   sharedState,
     numaAccessToken(token),
     options(sharedState.options),
     sharedHistories(sharedState.sharedHistories),
-    localNetwork(&network[token]),
+    networks(sharedState.networks),
+    localNetwork(&(*networks[0])[token]),
     refreshTable(*localNetwork) {
     clear();
 }
 
 void Search::Worker::ensure_network_replicated() {
     // Access once to force lazy initialization, avoiding initialization during search
-    localNetwork = &network.nearest(numaAccessToken, true);
+    for (const auto* network : networks)
+        network->nearest(numaAccessToken, true);
+
+    localNetwork = &networks[currentNet]->nearest(numaAccessToken, true);
+}
+
+// Changes to another network. All that was computed with the one before is of no use then.
+void Search::Worker::change_network(int net) {
+    currentNet   = net;
+    localNetwork = &networks[net]->nearest(numaAccessToken, false);
+    refreshTable.clear(*localNetwork);
+    accumulatorStack.forget();
 }
 
 // The OS may have moved a thread that is not bound, to another node or to another L3 cache, where
@@ -373,7 +384,7 @@ void Search::Worker::follow_cpu() {
         }
     }
 
-    localNetwork = &network.nearest(numaAccessToken, false);
+    localNetwork = &networks[currentNet]->nearest(numaAccessToken, false);
 }
 
 void Search::Worker::start_searching() {
@@ -910,7 +921,7 @@ void Search::Worker::clear() {
 
     ttMoveHistory = -40;
 
-    refreshTable.clear(network[numaAccessToken]);
+    refreshTable.clear((*networks[currentNet])[numaAccessToken]);
     accumulatorStack.clear();
 }
 
@@ -2115,6 +2126,9 @@ TimePoint Search::Worker::elapsed() const {
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
 Value Search::Worker::evaluate(const Position& pos) {
+    if (const int net = threads.currentNet.load(std::memory_order_relaxed); net != currentNet)
+        change_network(net);
+
     return Eval::evaluate(*localNetwork, pos, accumulatorStack, refreshTable);
 }
 
@@ -2461,6 +2475,11 @@ void SearchManager::check_time(Search::Worker& worker) {
 
     TimePoint elapsed = tm.elapsed([&worker]() { return worker.threads.nodes_searched(); });
     TimePoint tick    = worker.limits.startTime + elapsed;
+
+    if (Eval::uses_other_nets(worker.threads.size()))
+        if (const int net = Eval::net_at(now(), worker.limits.startTime);
+            net != worker.threads.currentNet)
+            worker.threads.currentNet = net;
 
     if (tick - lastInfoTime >= 1000)
     {

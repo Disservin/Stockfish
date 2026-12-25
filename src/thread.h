@@ -156,6 +156,7 @@ class ThreadPool {
     void ensure_network_replicated();
 
     std::atomic_bool stop, increaseDepth;
+    std::atomic<int> currentNet;  // all threads evaluate with it at the moment
 
     // The L3 caches on which threads that are not bound can run, if there are several of them, and
     // the number of sets of shared histories: one for each half of these caches, else one for a node

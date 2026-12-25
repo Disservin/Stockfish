@@ -1213,7 +1213,7 @@ universalclean:
 # cannot unlink; rmdir unlinks it without following it. No-op elsewhere.
 	@find "$(TEMP_DIR)" -type l -exec rmdir {} + 2>/dev/null || true
 	@rm -rf "$(TEMP_DIR)"
-	@rm -f universal/network_dump.inc
+	@rm -f universal/network_dump.inc universal/network_dump[234].inc
 
 # evaluation network (nnue)
 net:
@@ -1417,7 +1417,7 @@ endif
 
 ifeq ($(UNIVERSAL_BUILD),false)
   ifneq ($(UNIVERSAL_SLICE),true)
-    network_file = $(if $(filter -DNNUE_EMBEDDING_OFF -DNNUE_EMBEDDING_OFF=%,$(CPPFLAGS) $(CXXFLAGS)),,$(shell sed -n 's/^$(pound)define EvalFileDefaultName "\(nn-[0-9a-f]*\.nnue\)".*/\1/p' evaluate.h))
+    network_file = $(if $(filter -DNNUE_EMBEDDING_OFF -DNNUE_EMBEDDING_OFF=%,$(CPPFLAGS) $(CXXFLAGS)),,$(shell sed -n 's/^$(pound)define EvalFileDefaultName[234]\{0,1\} "\(nn-[0-9a-f]*\.nnue\)".*/\1/p' evaluate.h))
 network.o nnue/network.o: $$(wildcard $$(network_file))
   endif
 endif

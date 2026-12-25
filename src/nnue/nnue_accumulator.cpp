@@ -82,11 +82,15 @@ const AccumulatorState& AccumulatorStack::latest() const noexcept { return accum
 
 AccumulatorState& AccumulatorStack::mut_latest() noexcept { return accumulators[size - 1]; }
 
-// Forgets all that was computed, for a new network
 void AccumulatorStack::clear() noexcept {
+    forget();
+    reset();
+}
+
+// For another network: nothing is computed any more, but the moves are still there
+void AccumulatorStack::forget() noexcept {
     for (auto& state : accumulators)
         state.computedKey.fill(0);
-    reset();
 }
 
 void AccumulatorStack::reset() noexcept {

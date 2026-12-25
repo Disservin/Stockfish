@@ -30,6 +30,7 @@
 #include <string_view>
 #include <vector>
 
+#include "evaluate.h"
 #include "history.h"
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
@@ -172,25 +173,30 @@ struct LimitsType {
 };
 
 
+// The first network and the others that several threads use, too. Where one of these is missing the
+// first one stands in its place.
+using Networks =
+  std::array<const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>*, Eval::NetCount>;
+
 // The UCI stores the uci options, thread pool, and transposition table.
 // This struct is used to easily forward data to the Search::Worker class.
 struct SharedState {
-    SharedState(const OptionsMap&                                        optionsMap,
-                ThreadPool&                                              threadPool,
-                TranspositionTable&                                      transpositionTable,
-                std::map<NumaIndex, SharedHistories>&                    sharedHists,
-                const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& net) :
+    SharedState(const OptionsMap&                     optionsMap,
+                ThreadPool&                           threadPool,
+                TranspositionTable&                   transpositionTable,
+                std::map<NumaIndex, SharedHistories>& sharedHists,
+                const Networks&                       nets) :
         options(optionsMap),
         threads(threadPool),
         tt(transpositionTable),
         sharedHistories(sharedHists),
-        network(net) {}
+        networks(nets) {}
 
-    const OptionsMap&                                        options;
-    ThreadPool&                                              threads;
-    TranspositionTable&                                      tt;
-    std::map<NumaIndex, SharedHistories>&                    sharedHistories;
-    const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
+    const OptionsMap&                     options;
+    ThreadPool&                           threads;
+    TranspositionTable&                   tt;
+    std::map<NumaIndex, SharedHistories>& sharedHistories;
+    const Networks                        networks;
 };
 
 class Worker;
@@ -357,13 +363,14 @@ class Worker {
     TimePoint elapsed() const;
 
     Value evaluate(const Position&);
+    void  change_network(int net);
 
     // What every node reads comes first, in the cache line of sharedHistory and the next one
-    RelaxedAtomic<u64>                                       nodes;
-    ThreadPool&                                              threads;
-    TranspositionTable&                                      tt;
-    const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
-    usize                                                    threadIdx;
+    RelaxedAtomic<u64>  nodes;
+    ThreadPool&         threads;
+    TranspositionTable& tt;
+    usize               threadIdx;
+    int                 currentNet = 0;
 
     // The main thread has a SearchManager, the others have a nullptr
     std::unique_ptr<SearchManager> manager;
@@ -391,6 +398,8 @@ class Worker {
 
     // The sets of shared histories, by NUMA node or, if the threads are not bound, by L3 caches
     std::map<NumaIndex, SharedHistories>& sharedHistories;
+
+    const Networks networks;
 
     // The replica nearest to this thread, so that evaluate() needs no lookup
     const Eval::NNUE::Network* localNetwork;

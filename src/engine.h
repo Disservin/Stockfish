@@ -19,6 +19,7 @@
 #ifndef ENGINE_H_INCLUDED
 #define ENGINE_H_INCLUDED
 
+#include <array>
 #include <functional>
 #include <filesystem>
 #include <map>
@@ -96,7 +97,7 @@ class Engine {
     // network related
 
     void                              verify_network() const;
-    LargePagePtr<Eval::NNUE::Network> get_default_network();
+    LargePagePtr<Eval::NNUE::Network> get_default_network(Eval::NNUE::EvalFile& evalFile);
     void                              load_network(const std::filesystem::path& file);
     void save_network(const std::optional<std::filesystem::path>& file);
 
@@ -119,7 +120,7 @@ class Engine {
     std::string                          thread_binding_information_as_string() const;
 
    private:
-    LazyNumaReplicatedSystemWide<Eval::NNUE::Network> load_default_network();
+    LazyNumaReplicatedSystemWide<Eval::NNUE::Network> load_default_network(Eval::NNUE::EvalFile&);
 
     const std::filesystem::path binaryDirectory;
 
@@ -132,6 +133,17 @@ class Engine {
     TranspositionTable                                tt;
     Eval::NNUE::EvalFile                              networkFile;
     LazyNumaReplicatedSystemWide<Eval::NNUE::Network> network;
+
+    // The nets that several threads use for a part of the time, loaded as soon as there are so many
+    struct OtherNetwork {
+        std::string                                                        name;
+        Eval::NNUE::EvalFile                                               file;
+        std::unique_ptr<LazyNumaReplicatedSystemWide<Eval::NNUE::Network>> network = nullptr;
+    };
+    std::array<OtherNetwork, Eval::NetCount - 1> otherNetworks;
+
+    void load_other_network(OtherNetwork&);
+
     bool dirty;  // have histories and tt been modified since the last clear?
 
     Search::SearchManager::UpdateContext  updateContext;

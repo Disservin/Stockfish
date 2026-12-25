@@ -83,4 +83,37 @@ const unsigned int padding = 1;  // trailing NUL byte
     #endif
 extern const unsigned int gEmbeddedNNUESize = sizeof(gEmbeddedNNUEData) - padding;
 
+extern const unsigned char gEmbeddedNNUE2Data[] =
+    #ifdef __has_embed
+  {
+        #embed EvalFileDefaultName2
+};
+    #else
+        #include "network_dump2.inc"
+  ;
+    #endif
+extern const unsigned int gEmbeddedNNUE2Size = sizeof(gEmbeddedNNUE2Data) - padding;
+
+extern const unsigned char gEmbeddedNNUE3Data[] =
+    #ifdef __has_embed
+  {
+        #embed EvalFileDefaultName3
+};
+    #else
+        #include "network_dump3.inc"
+  ;
+    #endif
+extern const unsigned int gEmbeddedNNUE3Size = sizeof(gEmbeddedNNUE3Data) - padding;
+
+extern const unsigned char gEmbeddedNNUE4Data[] =
+    #ifdef __has_embed
+  {
+        #embed EvalFileDefaultName4
+};
+    #else
+        #include "network_dump4.inc"
+  ;
+    #endif
+extern const unsigned int gEmbeddedNNUE4Size = sizeof(gEmbeddedNNUE4Data) - padding;
+
 #endif

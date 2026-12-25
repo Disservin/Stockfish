@@ -109,6 +109,7 @@ class AccumulatorStack {
     [[nodiscard]] const AccumulatorState& latest() const noexcept;
 
     void     clear() noexcept;
+    void     forget() noexcept;
     void     reset() noexcept;
     Dirties& push(const Position& pos) noexcept;
     void     pop() noexcept;
