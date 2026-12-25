@@ -387,8 +387,8 @@ LargePagePtr<Eval::NNUE::Network> Engine::get_default_network(NN::EvalFile& eval
 void Engine::load_network(const std::filesystem::path& file) {
     network.modify_and_replicate(
       [this, &file](NN::Network& network_) { network_.load(binaryDirectory, file, networkFile); });
-    threads.clear();
     threads.ensure_network_replicated();
+    threads.clear();
 }
 
 void Engine::load_other_network(OtherNetwork& other) {
