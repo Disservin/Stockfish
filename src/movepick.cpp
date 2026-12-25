@@ -367,6 +367,15 @@ sf_never_inline void MovePicker::generate_quiets() {
     const __m512i noKey = _mm512_set1_epi32(NoKey);
     __m512i       best  = noKey;
 
+    // The keys are read in whole blocks
+    const auto fill = [&](int first) {
+        UNROLLED_FOR (int i = 0; i < QuietBlock; i += 16)
+            _mm512_storeu_si512(keys + first + i, noKey);
+    };
+    fill(0);
+    if (n > QuietBlock)
+        fill(n);
+
     for (int i = 0; i < n; i += 16)
     {
         const u16     valid = u16(_bzhi_u32(0xFFFF, std::min(n - i, 16)));
@@ -470,6 +479,10 @@ sf_never_inline void MovePicker::generate_quiets() {
 
     usize n    = 0;
     int   best = NoKey;  // largest key before what is taken off afterwards
+
+    // The keys are read in whole blocks
+    for (int i = 0; i < QuietBlock; ++i)
+        keys[i] = NoKey;
 
     // Pawns
     const auto     push     = [&](Bitboard b) { return us == WHITE ? b << 8 : b >> 8; };
@@ -605,9 +618,9 @@ sf_never_inline void MovePicker::generate_quiets() {
 
     count = int(n);
 
-    // The keys are read in blocks
-    for (int i = 0; i < KeyBlock; ++i)
-        keys[n + i] = NoKey;
+    if (count > QuietBlock)
+        for (int i = 0; i < QuietBlock; ++i)
+            keys[n + i] = NoKey;
 
     finish_quiets(best);
 }
@@ -625,17 +638,15 @@ void MovePicker::finish_quiets(int best) {
     out = {};
 
     if (ply < LOW_PLY_HISTORY_SIZE || (best != NoKey && keys[-best & (KeyScale - 1)] != best))
-        best = largest_key_below(FirstKey);
+        best = largest_key_below<QuietBlock>(FirstKey);
 
     nextKey = best;
 }
 
 // Returns the largest key of the list below the given one. Often only a few of the moves are ever
 // asked for, so this costs less than to sort them.
-int MovePicker::largest_key_below(int key) const {
-
-    // A number of whole blocks, so that compilers need no loop for a remainder
-    const int end = (count + KeyBlock - 1) & -KeyBlock;
+template<int Block>
+sf_always_inline int MovePicker::largest_key_below(int key) const {
 
     // Taken as unsigned numbers, the differences to smaller keys are larger than those to others
     u32 best = 0;
@@ -647,7 +658,7 @@ int MovePicker::largest_key_below(int key) const {
     const uint32x4_t below      = vdupq_n_u32(u32(key));
     uint32x4_t       largest[4] = {vdupq_n_u32(0), vdupq_n_u32(0), vdupq_n_u32(0), vdupq_n_u32(0)};
 
-    ROLLED_FOR (int i = 0; i < end; i += KeyBlock)
+    ROLLED_FOR (int i = 0; i < count; i += KeyBlock)
         UNROLLED_FOR (int k = 0; k < 4; ++k)
         {
             const uint32x4_t next = vreinterpretq_u32_s32(vld1q_s32(&keys[i + 4 * k]));
@@ -658,8 +669,12 @@ int MovePicker::largest_key_below(int key) const {
     best =
       vmaxvq_u32(vmaxq_u32(vmaxq_u32(largest[0], largest[1]), vmaxq_u32(largest[2], largest[3])));
 #else
-    for (int i = 0; i < end; ++i)
-        best = std::max(best, u32(keys[i]) - u32(key));
+    // The first block is read in any case
+    int first = 0;
+    do
+        for (int i = 0; i < Block; ++i)
+            best = std::max(best, u32(keys[first + i]) - u32(key));
+    while ((first += Block) < count);
 #endif
 
     return best >> 31 ? int(best + u32(key)) : NoKey;
@@ -667,15 +682,16 @@ int MovePicker::largest_key_below(int key) const {
 
 // Takes the next move out of the list and looks for the one after it right away: that is done
 // beside the search of the move.
+template<int Block>
 sf_always_inline Move MovePicker::next_in_order() {
 
     const Move move = moves[-nextKey & (KeyScale - 1)];
-    nextKey         = largest_key_below(nextKey);
+    nextKey         = largest_key_below<Block>(nextKey);
     return move;
 }
 
 // The same for the captures, which are taken out in next_move() itself
-sf_never_inline Move MovePicker::next_capture() { return next_in_order(); }
+sf_never_inline Move MovePicker::next_capture() { return next_in_order<KeyBlock>(); }
 
 // Returns the best quiet move that is not out yet and has a score of more than the given one,
 // but never the TT move.
@@ -686,7 +702,7 @@ sf_never_inline Move MovePicker::best_quiet(int score) {
         const int number = -nextKey & (KeyScale - 1);
         out[number / 64] |= 1ULL << (number % 64);
 
-        if (const Move move = next_in_order(); move != ttMove)
+        if (const Move move = next_in_order<QuietBlock>(); move != ttMove)
             return move;
     }
     return Move::none();

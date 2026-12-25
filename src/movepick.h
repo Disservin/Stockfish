@@ -73,9 +73,11 @@ class MovePicker {
     const PieceToHistory&      continuation_history(int i) const;
     std::array<const char*, 6> history_rows(Piece pc) const;
     void                       prefetch_history_rows() const;
-    int                        largest_key_below(int key) const;
-    Move                       next_in_order();
-    Move                       next_capture();
+    template<int Block>
+    int largest_key_below(int key) const;
+    template<int Block>
+    Move next_in_order();
+    Move next_capture();
     template<typename Pred>
     Move select(Pred);
     Move best_quiet(int score);
@@ -100,13 +102,22 @@ class MovePicker {
     // blocks of this size, enough for one register of 512 bits.
     static constexpr int KeyBlock = 16;
 
+    // Quiet moves are looked through in larger blocks where the registers are large enough for it.
+    // Nearly always there is only one of them, so that the processor does not have to guess at
+    // every look where the list ends.
+#ifdef USE_AVX2
+    static constexpr int QuietBlock = 3 * KeyBlock;
+#else
+    static constexpr int QuietBlock = KeyBlock;
+#endif
+
     std::array<u64, MAX_MOVES / 64> out;  // one bit for every quiet move that is out in order
 
     int  count;            // moves in the list
     int  nextKey;          // of the best move that is not out yet
     int  rest, restBegin;  // quiet moves with a score below the limit, the next and the first one
     int  badCount = 0, badNext = 0;
-    int  keys[MAX_MOVES + KeyBlock];
+    int  keys[MAX_MOVES + QuietBlock];
     Move moves[MAX_MOVES];
     Move badCaptures[MAX_MOVES];
 };
