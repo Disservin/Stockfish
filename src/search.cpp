@@ -470,6 +470,8 @@ void Search::Worker::start_searching() {
 // the search, or the maximum search depth is reached.
 bool Search::Worker::iterative_deepening() {
 
+    openCount = restartPly = 0, nextLook = 0, restarted = false;
+
     SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
 
     PVMoves pv;
@@ -884,6 +886,28 @@ void Search::Worker::undo_move(Position& pos, const Move move) {
 
 void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
+// Nothing of a search that was aborted may be used
+bool Search::Worker::aborted() const {
+    return threads.stop.load(std::memory_order_relaxed) || restartPly;
+}
+
+// Has another thread proved a better move at a PV node whose first move is still searched here?
+void Search::Worker::look_for_better_move() {
+
+    nextLook = nodes + 64;
+
+    for (int i = 0; i < openCount && !restartPly; ++i)
+    {
+        const OpenNode& node     = openNodes[i];
+        auto [hit, data, writer] = tt.probe(node.key);
+
+        if (hit && data.move && data.move != node.move && (data.bound & BOUND_LOWER)
+            && data.depth >= node.depth && is_valid(data.value)
+            && value_from_tt(data.value, node.ply, 0) > node.alpha)
+            restartPly = node.ply;
+    }
+}
+
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
@@ -948,6 +972,10 @@ Value Search::Worker::search(
     assert(0 < depth && depth < MAX_PLY);
     assert(!(PvNode && cutNode));
 
+    // Is this the second visit of a node that begins anew? Read before the first return, or the next
+    // PV node would take it for itself.
+    const bool wasRestarted = PvNode && std::exchange(restarted, false);
+
     // Check if we have an upcoming move that draws by repetition
     if (!rootNode && (pos.may_repeat() & (alpha < VALUE_DRAW)) && pos.upcoming_repetition(ss->ply))
     {
@@ -965,6 +993,8 @@ Value Search::Worker::search(
 
     SearchedList capturesSearched;
     SearchedList quietsSearched;
+
+    const Depth askedDepth = depth;
 
     // Step 1. Initialize node
     ss->inCheck   = pos.checkers();
@@ -984,9 +1014,11 @@ Value Search::Worker::search(
 
     if (!rootNode)
     {
+        if (openCount && !restartPly && nodes >= nextLook)
+            look_for_better_move();
+
         // Step 2. Check for aborted search or immediate draw
-        if (threads.stop.load(std::memory_order_relaxed) || pos.is_draw(ss->ply)
-            || ss->ply >= MAX_PLY)
+        if (aborted() || pos.is_draw(ss->ply) || ss->ply >= MAX_PLY)
             return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : value_draw(nodes);
 
         // Step 3. Mate distance pruning. Even if we mate at the next move our score
@@ -1329,6 +1361,9 @@ Value Search::Worker::search(
 
             undo_move(pos, move);
 
+            if (restartPly)
+                return VALUE_ZERO;
+
             if (value >= probCutBeta)
             {
                 // Save ProbCut data into transposition table
@@ -1502,6 +1537,10 @@ moves_loop:  // When in check, search starts here
             value = search<NonPV>(pos, ss, singularBeta - 1, singularBeta, singularDepth, cutNode);
             ss->excludedMove = Move::none();
 
+            // The value of an aborted search teaches nothing
+            if (restartPly)
+                return VALUE_ZERO;
+
             if (value < singularBeta)
             {
                 // Easier after a reduction
@@ -1656,7 +1695,7 @@ moves_loop:  // When in check, search starts here
 
             // Do a full-depth search when reduced LMR search fails high
             // (*Scaler) Shallower searches here don't scale well
-            if (value > alpha)
+            if (value > alpha && !restartPly)
             {
                 // Adjust full-depth search based on LMR results - if the result was
                 // good enough search deeper, if it was bad enough search shallower.
@@ -1702,7 +1741,13 @@ moves_loop:  // When in check, search starts here
                         || ttData.depth > 1)))
                 newDepth = std::max(newDepth, 1);
 
+            const bool open = moveCount == 1 && depth >= 8 && !rootNode && !wasRestarted
+                           && threads.size() >= 4 && pos.rule50_count() < 90;
+            if (open)
+                openNodes[openCount++] = {posKey, alpha, depth, move, ss->ply};
+
             value = -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
+            openCount -= open;
         }
 
         // Step 21. Undo move
@@ -1710,11 +1755,19 @@ moves_loop:  // When in check, search starts here
 
         assert(value > -VALUE_INFINITE && value < VALUE_INFINITE);
 
+        // Another thread has proved a better move for this node: begin it anew with that one
+        if (PvNode && !rootNode && restartPly == ss->ply)
+        {
+            restartPly = 0;
+            restarted  = true;
+            return search<nodeType>(pos, ss, alpha, beta, askedDepth, cutNode);
+        }
+
         // Step 22. Check for a new best move
         // If a stop occurred, the value of the search cannot be trusted,
         // and we return immediately without updating the best move,
         // principal variation or transposition table.
-        if (threads.stop.load(std::memory_order_relaxed))
+        if (aborted())
             return VALUE_ZERO;
 
         if (rootNode)
@@ -1767,6 +1820,17 @@ moves_loop:  // When in check, search starts here
 
                 if (value < beta)
                 {
+                    // Tell the threads that are still inside an older first move of this node
+                    if (PvNode && moveCount > 1 && depth >= 8 && !rootNode && !excludedMove
+                        && threads.size() >= 4 && !is_decisive(value))
+                    {
+                        auto [hit, now, writer] = tt.probe(posKey);
+                        if (!hit || now.depth < depth || !(now.bound & BOUND_LOWER)
+                            || value_from_tt(now.value, ss->ply, pos.rule50_count()) < value)
+                            writer.write(posKey, value_to_tt(value, ss->ply), true, BOUND_LOWER,
+                                         depth, move, unadjustedStaticEval, tt.generation());
+                    }
+
                     // Reduce other moves if we have found at least one score improvement
                     if (depth > 3 && depth < 12 && !is_decisive(value))
                         depth -= 3;
