@@ -158,7 +158,7 @@ class ThreadPool {
     std::atomic_bool stop, increaseDepth;
 
     // The L3 caches on which threads that are not bound can run, if there are several of them, and
-    // the number of sets of shared histories: one for every such cache, else one for every node
+    // the number of sets of shared histories: one for each half of these caches, else one for a node
     std::optional<NumaConfig> caches;
     usize                     historySets = 1;
 

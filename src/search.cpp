@@ -363,7 +363,7 @@ void Search::Worker::follow_cpu() {
 
         if (cache < total)
         {
-            moveHistories       = &sharedHistories.at(cache % threads.historySets);
+            moveHistories       = &sharedHistories.at(cache * threads.historySets / total);
             continuationHistory = &moveHistories->continuation_block(numaThreadIdx).table;
         }
     }

@@ -192,8 +192,8 @@ struct ContinuationHistoryBlock {
 // Set of histories shared between groups of threads. To avoid excessive
 // cross-node data transfer, histories are shared only between threads
 // on a given NUMA node. Threads that are not bound share the histories of
-// moves only with those on the same L3 cache, but the corrections of the static
-// evaluation, which gain most from every thread that adds to them, with all.
+// moves only with those on the same half of the L3 caches, but the corrections of the
+// static evaluation, which gain most from every thread that adds to them, with all.
 // The passed size must be a power of two to make the indexing more efficient.
 // Threads that write to the same entries slow each other down, so in groups of
 // more than eight every two of them have continuation histories of their own.

@@ -206,13 +206,14 @@ void ThreadPool::set(const NumaConfig&                           numaConfig,
                 counts[boundThreadToNumaNode[i]]++;
 
         // Threads that are not bound share the histories of moves with those on the same L3 cache,
-        // as it takes long to fetch what threads on another one have written
+        // as it takes long to fetch what threads on another one have written. If there are more than
+        // two caches, each half of them has a set: smaller groups learn too little from each other.
         caches.reset();
         if (!doBindThreads && requested > 1)
             if (auto l3 = NumaConfig::from_system(L3DomainsPolicy{}); l3.num_numa_nodes() > 1)
                 caches = std::move(l3);
 
-        historySets = caches ? std::min<usize>(caches->num_numa_nodes(), requested) : 1;
+        historySets = caches ? 2 : 1;
 
         sharedState.sharedHistories.clear();
         for (auto pair : counts)

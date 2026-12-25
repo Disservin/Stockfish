@@ -321,7 +321,7 @@ class Worker {
     SharedHistories&               sharedHistory;
     ContinuationCorrectionHistory& continuationCorrectionHistory;
 
-    // The set of the L3 cache on which the thread runs, for the histories of moves
+    // The set for the L3 cache on which the thread runs, for the histories of moves
     SharedHistories* moveHistories;
     ContinuationHistory (*continuationHistory)[2][2];
 
@@ -389,7 +389,7 @@ class Worker {
 
     const OptionsMap& options;
 
-    // The sets of shared histories, by NUMA node or, if the threads are not bound, by L3 cache
+    // The sets of shared histories, by NUMA node or, if the threads are not bound, by L3 caches
     std::map<NumaIndex, SharedHistories>& sharedHistories;
 
     // The replica nearest to this thread, so that evaluate() needs no lookup
