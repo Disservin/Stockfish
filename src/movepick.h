@@ -82,6 +82,10 @@ class MovePicker {
     template<typename Pred>
     Move select(Pred);
     Move best_quiet(int score);
+    Move good_capture();
+    Move probcut_capture();
+    // Quiet moves with at least this score are given out in descending order
+    int  limit_in_order() const { return -3560 * depth; }
     void close_gaps();
     u64  larger_keys(int first, int key) const;
     template<bool>

@@ -64,7 +64,8 @@ constexpr int LesserWeight = 20;  // times the piece: attacked by a lesser piece
 constexpr int CheckBonus   = 16384;
 
 constexpr int GoodQuietThreshold = -14000;
-constexpr int CaptureBonus       = 1 << 20;  // puts captures before all other evasions
+constexpr int NoScore            = -(1 << 22);  // below all others
+constexpr int CaptureBonus       = 1 << 20;     // puts captures before all other evasions
 
 // The key of a move is KeyScale * score - number of the move in the list. The moves are given
 // out by descending keys, so by descending scores and in their old order if these are equal.
@@ -322,6 +323,10 @@ template<GenType Type>
 sf_never_inline void MovePicker::generate_and_score() {
 
     static_assert(Type == CAPTURES || Type == EVASIONS, "Wrong type");
+
+    // The quiet moves come next, if no capture is good enough
+    if (Type == CAPTURES && first_stage == GOOD_CAPTURE && !skipQuiets)
+        prefetch_history_rows();
 
     const int n = count = int(generate<Type>(pos, moves) - moves);
 
@@ -732,11 +737,11 @@ sf_always_inline Move MovePicker::next_in_order() {
 sf_never_inline Move MovePicker::next_capture() { return next_in_order<KeyBlock>(); }
 sf_never_inline Move MovePicker::next_quiet() { return next_in_order<QuietBlock>(); }
 
-// Returns the best quiet move that is not out yet and has a score of more than the given one,
-// but never the TT move.
+// Returns the best quiet move that is not out yet if its score is above the given one and high
+// enough for this depth, but never the TT move.
 sf_never_inline Move MovePicker::best_quiet(int score) {
 
-    const int limit = KeyScale * score;
+    const int limit = KeyScale * std::max(score, limit_in_order() - 1);
     if (nextKey <= limit)
         return Move::none();
 
@@ -815,6 +820,21 @@ Move MovePicker::select(Pred filter) {
     return Move::none();
 }
 
+// Returns the best capture that does not lose too much and sets the others aside. Like the next one
+// a function of its own, so that next_move() has to save one register only.
+sf_never_inline Move MovePicker::good_capture() {
+    return select([&](Move m, int score) {
+        if (pos.see_ge(m, divide<18>(-score)))
+            return true;
+        badCaptures[badCount++] = m;
+        return false;
+    });
+}
+
+sf_never_inline Move MovePicker::probcut_capture() {
+    return select([&](Move m, int) { return pos.see_ge(m, threshold); });
+}
+
 #if defined(USE_NEON)
 // The move that will be given out next if nothing changes, only to fetch data for it. There is no
 // list yet while the move of the transposition table is searched.
@@ -835,8 +855,6 @@ Move MovePicker::peek() const {
 // picking the move with the highest score from a list of generated moves.
 Move MovePicker::next_move() {
 
-    // Quiet moves with at least this score are given out in descending order
-    const int limit = -3560 * depth;
 dispatch:
     switch (stage)
     {
@@ -848,30 +866,16 @@ dispatch:
     case INIT_FIRST_STAGE :
         if (first_stage == EVASION)
             generate_and_score<EVASIONS>();
-        else if (first_stage == GOOD_CAPTURE)
-        {
-            // The quiet moves come next, if no capture is good enough
-            if (!skipQuiets)
-                prefetch_history_rows();
-            generate_and_score<CAPTURES>();
-
-            stage = GOOD_CAPTURE;
-            goto good_capture;
-        }
         else
             generate_and_score<CAPTURES>();
 
         stage = first_stage;
-        goto dispatch;
+        if (first_stage != GOOD_CAPTURE)
+            goto dispatch;
+        [[fallthrough]];
 
     case GOOD_CAPTURE :
-good_capture:
-        if (const Move move = select([&](Move m, int score) {
-                if (pos.see_ge(m, divide<18>(-score)))
-                    return true;
-                badCaptures[badCount++] = m;
-                return false;
-            }))
+        if (const Move move = good_capture())
             return move;
 
         if (!skipQuiets)
@@ -883,10 +887,10 @@ good_capture:
     case GOOD_QUIET :
         if (!skipQuiets)
         {
-            if (const Move move = best_quiet(std::max(GoodQuietThreshold, limit - 1)))
+            if (const Move move = best_quiet(GoodQuietThreshold))
                 return move;
 
-            if (limit > GoodQuietThreshold)
+            if (limit_in_order() > GoodQuietThreshold)
                 close_gaps();
         }
 
@@ -894,7 +898,7 @@ good_capture:
         [[fallthrough]];
 
     case GOOD_REST :
-        if (!skipQuiets && limit > GoodQuietThreshold)
+        if (!skipQuiets && limit_in_order() > GoodQuietThreshold)
             if (const Move move = next_rest<true>())
                 return move;
 
@@ -911,9 +915,9 @@ good_capture:
     case BAD_QUIET :
         if (!skipQuiets)
         {
-            if (limit <= GoodQuietThreshold)
+            if (limit_in_order() <= GoodQuietThreshold)
             {
-                if (const Move move = best_quiet(limit - 1))
+                if (const Move move = best_quiet(NoScore))
                     return move;
 
                 close_gaps();
@@ -932,7 +936,7 @@ good_capture:
         return select([](Move, int) { return true; });
 
     case PROBCUT :
-        return select([&](Move m, int) { return pos.see_ge(m, threshold); });
+        return probcut_capture();
 
     default :
         assert(false);
