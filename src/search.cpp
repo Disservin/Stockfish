@@ -1222,15 +1222,9 @@ Value Search::Worker::search(
     }
 
     // Step 10. Null move search with verification search
-    // The more the static evaluation has gained since our last move, the earlier it comes
-    bool nullNode;
-    int  nullOver;
-    nullNode = cutNode;
-    nullOver = !nullNode ? 0
-                         : ss->staticEval + 50 * ss->priorNMPFailHigh
-                             - (beta + (368 - 14 * depth - 46 * improving));
-    if (nullNode && (ss - 1)->currentMove != Move::null() && nullOver >= 0 && !excludedMove
-        && pos.non_pawn_material(us) && ss->ply >= nmpMinPly && beta >= -2028)
+    if (cutNode
+        && ss->staticEval + 50 * ss->priorNMPFailHigh >= beta - 14 * depth - 46 * improving + 368
+        && !excludedMove && pos.non_pawn_material(us) && ss->ply >= nmpMinPly && beta >= -2028)
     {
         assert((ss - 1)->currentMove != Move::null());
 
@@ -1272,8 +1266,10 @@ Value Search::Worker::search(
                 return nullValue;
             }
         }
-        else if (cutNode && depth >= 2 && nullValue >= beta - 57)
-            depth -= 1;
+        // If the null move search only just failed low, a real move is likely
+        // to hold beta, so search the rest of the node one ply shallower.
+        else if (nullValue >= beta - 57 && depth >= 2)
+            depth--;
     }
 
     improving |= ss->staticEval >= beta;
@@ -1605,8 +1601,8 @@ moves_loop:  // When in check, search starts here
             r += (257 + 1154 * allNode) * (cutoffs > 1) + 1061 * (cutoffs > 2);
 
             // For first picked move (ttMove) reduce reduction
-            if (move == ttData.move && (ss + 1)->cutoffCnt <= 1)
-                r = r - 1909;
+            if (move == ttData.move && cutoffs <= 1)
+                r -= 1909;
 
             if (capture)
                 ss->statScore = divide<128>(973 * int(PieceValue[pos.captured_piece()])
