@@ -82,6 +82,7 @@ class MovePicker {
     Move select(Pred);
     Move best_quiet(int score);
     void close_gaps();
+    u64  larger_keys(int first, int key) const;
     template<bool>
     Move next_rest();
 
@@ -110,8 +111,6 @@ class MovePicker {
 #else
     static constexpr int QuietBlock = KeyBlock;
 #endif
-
-    std::array<u64, MAX_MOVES / 64> out;  // one bit for every quiet move that is out in order
 
     int  count;            // moves in the list
     int  nextKey;          // of the best move that is not out yet

@@ -24,7 +24,7 @@
 #include <initializer_list>
 #include <limits>
 
-#ifdef USE_AVX512ICL
+#ifdef USE_AVX2
     #include <immintrin.h>
 #elif defined(USE_NEON)
     #include <arm_neon.h>
@@ -635,8 +635,6 @@ void MovePicker::finish_quiets(int best) {
         for (int i = 0; i < count; ++i)
             keys[i] += KeyScale * (8 * (*lowPlyHistory)[ply][moves[i].raw()] / (1 + ply));
 
-    out = {};
-
     if (ply < LOW_PLY_HISTORY_SIZE || (best != NoKey && keys[-best & (KeyScale - 1)] != best))
         best = largest_key_below<QuietBlock>(FirstKey);
 
@@ -698,13 +696,9 @@ sf_never_inline Move MovePicker::next_capture() { return next_in_order<KeyBlock>
 sf_never_inline Move MovePicker::best_quiet(int score) {
 
     while (nextKey > KeyScale * score)
-    {
-        const int number = -nextKey & (KeyScale - 1);
-        out[number / 64] |= 1ULL << (number % 64);
-
         if (const Move move = next_in_order<QuietBlock>(); move != ttMove)
             return move;
-    }
+
     return Move::none();
 }
 
@@ -714,7 +708,7 @@ void MovePicker::close_gaps() {
 
     restBegin = 0;
     for (int first = 0; first < count; first += 64)
-        for (u64 b = out[first / 64]; b; ++restBegin)
+        for (u64 b = larger_keys(first, nextKey); b; ++restBegin)
         {
             const int gap = first + int(pop_lsb(b));
 
@@ -722,6 +716,27 @@ void MovePicker::close_gaps() {
             moves[gap] = moves[restBegin];
         }
     rest = restBegin;
+}
+
+// One bit for each of up to 64 moves that has a larger key than the given one
+u64 MovePicker::larger_keys(int first, int key) const {
+
+    const int n    = std::min(count - first, 64);
+    u64       bits = 0;
+
+#if defined(USE_AVX2)
+    for (int i = 0; i < n; i += 8)
+    {
+        const __m256i block =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(keys + first + i));
+        const __m256i larger = _mm256_cmpgt_epi32(block, _mm256_set1_epi32(key));
+        bits |= u64(_mm256_movemask_ps(_mm256_castsi256_ps(larger))) << i;
+    }
+#else
+    for (int i = 0; i < n; ++i)
+        bits |= u64(keys[first + i] > key) << i;
+#endif
+    return bits;
 }
 
 // Returns the next one of the other quiet moves, either those above the threshold for good quiet
