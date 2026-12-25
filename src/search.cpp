@@ -2072,6 +2072,12 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
     static constexpr std::array<ConthistBonus, 5> conthist_bonuses = {
       {{1, 511}, {2, 345}, {3, 151}, {4, 257}, {6, 203}}};
 
+    // These entries are shared between threads and often in the cache of another core.
+    // Prefetch all of them first, so that the cache misses overlap.
+    for (const auto [i, weight] : conthist_bonuses)
+        if (i <= 2 || !ss->inCheck)
+            prefetch(&(*(ss - i)->continuationHistory)[pc][to]);
+
     // Multipliers for positive history consistency
     constexpr int CMHCMultipliers[] = {95, 98, 113, 108, 123, 119};
     int           positiveCount     = 0;
@@ -2099,16 +2105,21 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
 void update_quiet_histories(
   const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus) {
 
-    Color us = pos.side_to_move();
+    const Color  us        = pos.side_to_move();
+    const Piece  pc        = pos.moved_piece(move);
+    const Square to        = move.to_sq();
+    auto&        pawnEntry = workerThread.sharedHistory.pawn_entry(pos)[pc][to];
+
+    prefetch(&pawnEntry);
+
     workerThread.mainHistory[us][move.raw()] << bonus;  // Untuned to prevent duplicate effort
 
     if (ss->ply < LOW_PLY_HISTORY_SIZE)
         workerThread.lowPlyHistory[ss->ply][move.raw()] << bonus * 734 / 1024;
 
-    update_continuation_histories(ss, pos.moved_piece(move), move.to_sq(), bonus * 795 / 1024);
+    update_continuation_histories(ss, pc, to, bonus * 795 / 1024);
 
-    workerThread.sharedHistory.pawn_entry(pos)[pos.moved_piece(move)][move.to_sq()]
-      << bonus * (bonus > -5 ? 1056 : 423) / 1024;
+    pawnEntry << bonus * (bonus > -5 ? 1056 : 423) / 1024;
 }
 }
 
