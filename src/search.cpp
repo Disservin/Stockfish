@@ -470,7 +470,8 @@ void Search::Worker::start_searching() {
 // the search, or the maximum search depth is reached.
 bool Search::Worker::iterative_deepening() {
 
-    openCount = restartPly = 0, nextLook = 0, restarted = false;
+    openCount = restartPly = 0, restarted = false;
+    nextLook = 0, lookFrom = NEVER, stopFlag = &threads.stop;
 
     SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
 
@@ -888,13 +889,15 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Nothing of a search that was aborted may be used
 bool Search::Worker::aborted() const {
-    return threads.stop.load(std::memory_order_relaxed) || restartPly;
+    assert((stopFlag == &RESTART) == bool(restartPly));
+
+    return stopFlag->load(std::memory_order_relaxed);
 }
 
 // Has another thread proved a better move at a PV node whose first move is still searched here?
 void Search::Worker::look_for_better_move() {
 
-    nextLook = nodes + 64;
+    nextLook = lookFrom = nodes + 64;
 
     for (int i = 0; i < openCount && !restartPly; ++i)
     {
@@ -904,7 +907,11 @@ void Search::Worker::look_for_better_move() {
         if (hit && data.move && data.move != node.move && (data.bound & BOUND_LOWER)
             && data.depth >= node.depth && is_valid(data.value)
             && value_from_tt(data.value, node.ply, 0) > node.alpha)
+        {
             restartPly = node.ply;
+            lookFrom   = NEVER;
+            stopFlag   = &RESTART;
+        }
     }
 }
 
@@ -1014,7 +1021,9 @@ Value Search::Worker::search(
 
     if (!rootNode)
     {
-        if (openCount && !restartPly && nodes >= nextLook)
+        assert(lookFrom == (openCount && !restartPly ? nextLook : NEVER));
+
+        if (nodes >= lookFrom)
             look_for_better_move();
 
         // Step 2. Check for aborted search or immediate draw
@@ -1744,10 +1753,15 @@ moves_loop:  // When in check, search starts here
             const bool open = moveCount == 1 && depth >= 8 && !rootNode && !wasRestarted
                            && threads.size() >= 4 && pos.rule50_count() < 90;
             if (open)
+            {
                 openNodes[openCount++] = {posKey, alpha, depth, move, ss->ply};
+                lookFrom               = nextLook;
+            }
 
             value = -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
-            openCount -= open;
+
+            if (open && --openCount == 0)
+                lookFrom = NEVER;
         }
 
         // Step 21. Undo move
@@ -1760,6 +1774,8 @@ moves_loop:  // When in check, search starts here
         {
             restartPly = 0;
             restarted  = true;
+            lookFrom   = openCount ? nextLook : NEVER;
+            stopFlag   = &threads.stop;
             return search<nodeType>(pos, ss, alpha, beta, askedDepth, cutNode);
         }
 

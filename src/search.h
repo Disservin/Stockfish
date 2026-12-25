@@ -384,9 +384,19 @@ class Worker {
         Move  move;
         int   ply;
     };
-    int      openCount = 0, restartPly = 0;
-    bool     restarted = false;
-    u64      nextLook  = 0;
+    int  openCount = 0, restartPly = 0;
+    bool restarted = false;
+
+    // Number of nodes from which the next look is due, and the same for every node to read: all ones
+    // while there is nothing to look for
+    u64 nextLook = 0, lookFrom = NEVER;
+
+    // What every node reads to see whether the search was aborted: the flag of all threads, or one
+    // that is always set while the node at restartPly has not begun anew yet
+    static constexpr u64                 NEVER = ~u64(0);
+    static inline const std::atomic_bool RESTART{true};
+    const std::atomic_bool*              stopFlag;
+
     OpenNode openNodes[MAX_PLY];
 
     // The main thread has a SearchManager, the others have a nullptr
