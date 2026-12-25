@@ -73,12 +73,4 @@ alignas(64) extern constexpr SquarePairBB BetweenBB = []() {
     return t;
 }();
 
-alignas(64) extern constexpr SquarePairBB inverse_RayPassBB = []() {
-    SquarePairBB t{};
-    for (Square s1 = SQ_A1; s1 <= SQ_H8; ++s1)
-        for (Square s2 = SQ_A1; s2 <= SQ_H8; ++s2)
-            t[s2][s1] = LineBB[s1][s2] & (s2 > s1 ? ~Bitboard(0) << (s1 + 1) : square_bb(s1) - 1);
-    return t;
-}();
-
 }  // namespace Stockfish::Attacks

@@ -134,7 +134,6 @@ using SquarePairBB = std::array<SquareBB, SQUARE_NB>;
 
 extern const SquarePairBB LineBB;
 extern const SquarePairBB BetweenBB;
-extern const SquarePairBB inverse_RayPassBB;
 
 // horizontal/vertical/diagonal line passing through s1 and s2
 inline Bitboard line_bb(Square s1, Square s2) {
@@ -149,12 +148,6 @@ inline Bitboard between_bb(Square s1, Square s2) {
     return BetweenBB[s1][s2];
 }
 
-// ray going from s1 to s2 and past, excluding s1
-inline Bitboard ray_pass_bb(Square s1, Square s2) {
-    assert(is_ok(s1) && is_ok(s2));
-    return inverse_RayPassBB[s2][s1];
-}
-
 // diagonal / antidiagonal passing through s, excluding s
 inline Bitboard diag_mask_bb(Square s) {
     assert(is_ok(s));
@@ -164,6 +157,21 @@ inline Bitboard diag_mask_bb(Square s) {
 inline Bitboard antidiag_mask_bb(Square s) {
     assert(is_ok(s));
     return DualMagics[s].maskAntidiag;
+}
+
+// horizontal/vertical/diagonal line passing through s and to, excluding s. The squares must be
+// aligned. Unlike line_bb() this only reads the masks that the slider attacks of s use as well.
+inline Bitboard line_through_bb(Square s, Square to) {
+    assert(is_ok(s) && is_ok(to) && s != to);
+    const DualMagic& m    = DualMagics[s];
+    Bitboard         line = rank_bb(s) ^ s;
+    if (m.maskFile & to)
+        line = m.maskFile;
+    if (m.maskDiag & to)
+        line = m.maskDiag;
+    if (m.maskAntidiag & to)
+        line = m.maskAntidiag;
+    return line;
 }
 
 // Returns the bitboard of target square for the given step
