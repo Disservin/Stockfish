@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <optional>
 #include <string>
 #include <vector>
@@ -141,18 +142,15 @@ Value Network::evaluate(const Position&    pos,
                         AccumulatorStack&  accumulatorStack,
                         AccumulatorCaches& cache) const {
 
-    constexpr u64 alignment = CacheLineSize;
+    auto& [features, nnzInfo] = accumulatorStack.transformed;
 
-    alignas(alignment) TransformedFeatureType transformedFeatures[FeatureTransformer::BufferSize];
-
-    ASSERT_ALIGNED(transformedFeatures, alignment);
-
-    NNZInfo<L1> nnzInfo;
+    static_assert(sizeof(features) == FeatureTransformer::BufferSize);
+    new (&nnzInfo) NNZInfo<L1>;
 
     const int bucket = layer_stack(pos);
 
-    featureTransformer.transform(pos, accumulatorStack, cache, transformedFeatures, nnzInfo);
-    const auto positional = network[bucket].propagate(transformedFeatures, nnzInfo);
+    featureTransformer.transform(pos, accumulatorStack, cache, features, nnzInfo);
+    const auto positional = network[bucket].propagate(features, nnzInfo);
     return static_cast<Value>(positional);
 }
 
