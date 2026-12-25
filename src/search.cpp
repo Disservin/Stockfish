@@ -1601,8 +1601,7 @@ moves_loop:  // When in check, search starts here
             r += (257 + 1154 * allNode) * (cutoffs > 1) + 1061 * (cutoffs > 2);
 
             // For first picked move (ttMove) reduce reduction
-            if (move == ttData.move && cutoffs <= 1)
-                r -= 1909;
+            r -= 1909 * (move == ttData.move);
 
             if (capture)
                 ss->statScore = divide<128>(973 * int(PieceValue[pos.captured_piece()])
