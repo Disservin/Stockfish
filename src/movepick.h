@@ -78,6 +78,7 @@ class MovePicker {
     template<int Block>
     Move next_in_order();
     Move next_capture();
+    Move next_quiet();
     template<typename Pred>
     Move select(Pred);
     Move best_quiet(int score);

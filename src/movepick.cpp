@@ -76,6 +76,23 @@ static_assert(KeyScale >= MAX_MOVES);
 
 constexpr int score_of(int key) { return (key + KeyScale - 1) >> KeyShift; }
 
+#ifdef USE_AVX2
+// Adds the vector to each eight of so many numbers. Returns the largest sums, taken as unsigned.
+template<int Size>
+sf_always_inline __m256i largest_sum(const int* numbers, __m256i v) {
+
+    const auto sum = [&](int i) {
+        return _mm256_add_epi32(v,
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(numbers + i)));
+    };
+
+    __m256i largest = _mm256_max_epu32(sum(0), sum(8));
+    UNROLLED_FOR (int i = 16; i < Size; i += 16)
+        largest = _mm256_max_epu32(largest, _mm256_max_epu32(sum(i), sum(i + 8)));
+    return largest;
+}
+#endif
+
 // Fold the move-ordering weights into the lookup tables at compile time.
 template<int Scale>
 constexpr auto ScaledPieceValue = [] {
@@ -373,7 +390,7 @@ sf_never_inline void MovePicker::generate_quiets() {
             _mm512_storeu_si512(keys + first + i, noKey);
     };
     fill(0);
-    if (n > QuietBlock)
+    if (n >= QuietBlock)
         fill(n);
 
     for (int i = 0; i < n; i += 16)
@@ -618,7 +635,7 @@ sf_never_inline void MovePicker::generate_quiets() {
 
     count = int(n);
 
-    if (count > QuietBlock)
+    if (count >= QuietBlock)
         for (int i = 0; i < QuietBlock; ++i)
             keys[n + i] = NoKey;
 
@@ -647,9 +664,26 @@ template<int Block>
 sf_always_inline int MovePicker::largest_key_below(int key) const {
 
     // Taken as unsigned numbers, the differences to smaller keys are larger than those to others
+
+#if defined(USE_AVX2)
+    // NoKey needs no test: its difference is larger than those to keys that are not smaller, and it
+    // is always among the keys that are read, behind the last move.
+    const __m256i minusKey = _mm256_set1_epi32(-key);
+
+    __m256i largest = largest_sum<Block>(keys, minusKey);
+    for (int first = Block; first <= count; first += Block)
+        largest = _mm256_max_epu32(largest, largest_sum<Block>(keys + first, minusKey));
+
+    __m128i best =
+      _mm_max_epu32(_mm256_castsi256_si128(largest), _mm256_extracti128_si256(largest, 1));
+    best = _mm_max_epu32(best, _mm_unpackhi_epi64(best, best));
+    best = _mm_max_epu32(best, _mm_srli_epi64(best, 32));
+
+    return int(u32(_mm_cvtsi128_si32(best)) + u32(key));
+#else
     u32 best = 0;
 
-#if defined(USE_NEON) && USE_NEON >= 8
+    #if defined(USE_NEON) && USE_NEON >= 8
     // Four maxima side by side: with a single one every step would have to wait for the one before,
     // which takes two cycles on these processors
     static_assert(KeyBlock == 16);
@@ -666,16 +700,17 @@ sf_always_inline int MovePicker::largest_key_below(int key) const {
 
     best =
       vmaxvq_u32(vmaxq_u32(vmaxq_u32(largest[0], largest[1]), vmaxq_u32(largest[2], largest[3])));
-#else
+    #else
     // The first block is read in any case
     int first = 0;
     do
         for (int i = 0; i < Block; ++i)
             best = std::max(best, u32(keys[first + i]) - u32(key));
     while ((first += Block) < count);
-#endif
+    #endif
 
     return best >> 31 ? int(best + u32(key)) : NoKey;
+#endif
 }
 
 // Takes the next move out of the list and looks for the one after it right away: that is done
@@ -688,18 +723,23 @@ sf_always_inline Move MovePicker::next_in_order() {
     return move;
 }
 
-// The same for the captures, which are taken out in next_move() itself
+// The same for the captures, which are taken out in next_move() itself, and for the quiet moves
 sf_never_inline Move MovePicker::next_capture() { return next_in_order<KeyBlock>(); }
+sf_never_inline Move MovePicker::next_quiet() { return next_in_order<QuietBlock>(); }
 
 // Returns the best quiet move that is not out yet and has a score of more than the given one,
 // but never the TT move.
 sf_never_inline Move MovePicker::best_quiet(int score) {
 
-    while (nextKey > KeyScale * score)
-        if (const Move move = next_in_order<QuietBlock>(); move != ttMove)
-            return move;
+    const int limit = KeyScale * score;
+    if (nextKey <= limit)
+        return Move::none();
 
-    return Move::none();
+    if (const Move move = next_in_order<QuietBlock>(); move != ttMove)
+        return move;
+
+    // Rare enough for a call, and the keys need not stay in registers for it
+    return nextKey > limit ? next_quiet() : Move::none();
 }
 
 // Closes the gaps in the list when all quiet moves with a score of at least the limit are out:
