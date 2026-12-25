@@ -298,16 +298,21 @@ sf_always_inline void MovePicker::prefetch_history_rows() const {
 
 #if !defined(USE_SSE2) || defined(USE_AVX2)
     const Color us   = pos.side_to_move();
-    const auto  rows = history_rows(make_piece(us, NO_PIECE_TYPE));
+    const auto  rows = history_rows(make_piece(us, KING));
 
     ROLLED_FOR (PieceType pt = PAWN; pt <= KING; ++pt)
-        if (pos.pieces(us, pt))
-            UNROLLED_FOR (int k = 0; k < int(rows.size()); ++k)
-            {
-                const char* row = rows[k] + 2 * SQUARE_NB * pt;
-                prefetch(row);
-                prefetch(row + 64);
-            }
+    {
+        // For a type that we do not have, the rows of the king once more: whether it is there is
+        // asked for both sides in turn, and a jump would often be foretold wrongly.
+        const isize there = -isize(bool(pos.pieces(us, pt)));
+        const isize back  = there & (2 * SQUARE_NB * (pt - KING));
+
+        UNROLLED_FOR (int k = 0; k < int(rows.size()); ++k)
+        {
+            prefetch(rows[k] + back);
+            prefetch(rows[k] + back + 64);
+        }
+    }
 #endif
 }
 
