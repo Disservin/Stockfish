@@ -828,6 +828,7 @@ void Search::Worker::clear() {
             h.fill(5);
 
     refreshTable.clear(network[numaAccessToken]);
+    accumulatorStack.clear();
 }
 
 

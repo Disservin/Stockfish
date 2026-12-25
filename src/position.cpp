@@ -1076,7 +1076,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     }
 
     // Update the key with the final value
-    st->key = k;
+    st->key = dirties.key = k;
 
     // Switch side before prefetching to get correct history entries
     sideToMove = ~sideToMove;
