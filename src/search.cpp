@@ -2474,8 +2474,7 @@ void SearchManager::check_time(Search::Worker& worker) {
     TimePoint tick    = worker.limits.startTime + elapsed;
 
     if (Eval::uses_other_nets(worker.threads.size()))
-        if (const int net = Eval::net_at(now(), worker.limits.startTime);
-            net != worker.threads.currentNet)
+        if (const int net = Eval::net_at(worker.nodes); net != worker.threads.currentNet)
             worker.threads.currentNet = net;
 
     if (tick - lastInfoTime >= 1000)

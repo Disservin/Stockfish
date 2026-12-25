@@ -47,18 +47,17 @@ constexpr int NetCount = 4;
 // Whether so many threads use the other nets, too
 constexpr bool uses_other_nets(usize threadCount) { return threadCount >= 4; }
 
-// The time of a search is cut into slices, and NetOfSlice names the net of eight of them in turn:
-// 0 is the first one, 1 the second and so on. All threads change the net at the same time,
-// because two nets in one L3 cache push each other out. After a change the net has to come into the
-// cache, which costs every thread about 0.2 ms. The turn begins with the search and shows all nets
-// within its first four slices, because many searches are short: at 60+0.6 with eight threads a
-// quarter is over after 0.4 s.
-constexpr TimePoint NetSlice      = 100;  // ms
-constexpr int       NetOfSlice[8] = {0, 1, 3, 2, 2, 1, 0, 0};
+// A search is cut into slices by the nodes of its main thread, and NetOfSlice names the net of
+// eight of them in turn: 0 is the first one, 1 the second and so on. Nodes and not time, so a
+// search of a given size uses the same nets on every computer and with every kind of limit. All
+// threads change the net together, because two nets in one L3 cache push each other out. After a
+// change the net has to come into the cache, which costs every thread about 0.2 ms. The turn
+// begins with the search and shows all nets within its first four slices, because many searches
+// are short.
+constexpr u64 NetSlice      = 65536;  // 0.1 s at 672,000 nodes a second, the speed of fishtest
+constexpr int NetOfSlice[8] = {0, 1, 3, 2, 2, 1, 0, 0};
 
-constexpr int net_at(TimePoint time, TimePoint startTime) {
-    return NetOfSlice[(time - startTime) / NetSlice % 8];
-}
+constexpr int net_at(u64 mainNodes) { return NetOfSlice[mainNodes / NetSlice % 8]; }
 
 namespace NNUE {
 class Network;
