@@ -68,6 +68,24 @@ inline void* map_shared(int fd, usize size) noexcept {
 #endif
 }
 
+#if defined(__linux__)
+constexpr usize CollapseSize = 2 * 1024 * 1024;
+
+// Move shared memory to huge pages. A single request for the whole range stops at the first huge
+// page that the kernel cannot allocate, so on failure ask for each huge page separately.
+inline void collapse_to_huge_pages(char* mem, usize size, bool creator) noexcept {
+    // Empty memory cannot be collapsed, so the creator touches each huge page first
+    if (creator)
+        for (usize i = 0; i < size; i += CollapseSize)
+            mem[i] = 0;
+
+    // EINVAL means that MADV_COLLAPSE is not supported (Linux < 6.1)
+    if (madvise(mem, size, MADV_COLLAPSE) != 0 && errno != EINVAL)
+        for (usize i = 0; i < size; i += CollapseSize)
+            (void) madvise(mem + i, CollapseSize, MADV_COLLAPSE);
+}
+#endif
+
 class SharedMemoryRegistry {
    private:
     inline static std::once_flag           register_atexit_once_;
@@ -208,6 +226,14 @@ class SharedMemory {
     static_assert(!std::is_pointer_v<T>, "T cannot be a pointer type");
 
    private:
+#if defined(__linux__)
+    // Rounded up, so that the tail can be on a huge page too
+    static constexpr usize MappedSize =
+      (sizeof(T) + detail::CollapseSize - 1) / detail::CollapseSize * detail::CollapseSize;
+#else
+    static constexpr usize MappedSize = sizeof(T);
+#endif
+
     void* mapped_ptr_ = nullptr;
     T*    data_ptr_   = nullptr;  // = mapped_ptr_
 
@@ -248,7 +274,7 @@ class SharedMemory {
             server_thread_.join();
 
         if (mapped_ptr_)
-            munmap(mapped_ptr_, sizeof(T));
+            munmap(mapped_ptr_, MappedSize);
     }
 
     SharedMemory(const SharedMemory&)            = delete;
@@ -519,38 +545,33 @@ class SharedMemory {
                 unlink(temp_path);
 #endif
 
-                if (ftruncate(memfd.get(), sizeof(T)) != 0)
+                if (ftruncate(memfd.get(), MappedSize) != 0)
                     return false;
             }
 
             assert(memfd.is_valid());
 
             // Try to map the memfd
-            T* mapped_mem = static_cast<T*>(detail::map_shared(memfd.get(), sizeof(T)));
+            T* mapped_mem = static_cast<T*>(detail::map_shared(memfd.get(), MappedSize));
             if (mapped_mem == MAP_FAILED)
                 return false;
 
 #ifdef MADV_HUGEPAGE
-            (void) madvise(mapped_mem, sizeof(T), MADV_HUGEPAGE);
+            (void) madvise(mapped_mem, MappedSize, MADV_HUGEPAGE);
 #endif
 
-            if (creator)
-            {
 #if defined(__linux__)
-                // Collapse before writing, to avoid faulting in and then copying every small page.
-                // Empty memory cannot be collapsed, so touch each huge page first.
-                for (usize i = 0; i < sizeof(T); i += 2 * 1024 * 1024)
-                    reinterpret_cast<char*>(mapped_mem)[i] = 0;
-
-                (void) madvise(mapped_mem, sizeof(T), MADV_COLLAPSE);
+            // The creator collapses before writing, to avoid faulting in and then copying every small
+            // page. Processes that join later retry the huge pages that were not available then.
+            detail::collapse_to_huge_pages(reinterpret_cast<char*>(mapped_mem), MappedSize,
+                                           creator);
 #endif
 
-                // Creator is responsible for initialization
-                if (!init(mapped_mem))
-                {
-                    munmap(mapped_mem, sizeof(T));
-                    return false;
-                }
+            // Creator is responsible for initialization
+            if (creator && !init(mapped_mem))
+            {
+                munmap(mapped_mem, MappedSize);
+                return false;
             }
 
             mapped_ptr_ = data_ptr_ = mapped_mem;
