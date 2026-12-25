@@ -1109,10 +1109,13 @@ void Position::do_move(Move                   m,
     if (moveHistories)
     {
         prefetch(&moveHistories->pawn_entry(*this)[pc][to]);
-        prefetch(&corrections->pawn_correction_entry(*this));
-        prefetch(&corrections->minor_piece_correction_entry(*this));
-        prefetch(&corrections->nonpawn_correction_entry<WHITE>(*this));
-        prefetch(&corrections->nonpawn_correction_entry<BLACK>(*this));
+
+        // An entry of ten bytes may lie across two cache lines, so that not its beginning
+        // is asked for, but the field that will be read.
+        prefetch(&corrections->pawn_correction_entry(*this).pawn[1]);
+        prefetch(&corrections->minor_piece_correction_entry(*this).minor);
+        prefetch(&corrections->nonpawn_correction_entry<WHITE>(*this).nonPawnWhite);
+        prefetch(&corrections->nonpawn_correction_entry<BLACK>(*this).nonPawnBlack);
     }
 
     // Move the piece. The tricky Chess960 castling is handled earlier
