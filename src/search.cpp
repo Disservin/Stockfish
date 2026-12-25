@@ -208,7 +208,12 @@ std::pair<Value, Bound> tablebase_score(TB::WDLScore wdl, int ply, bool useRule5
 Value value_draw(usize nodes) { return VALUE_DRAW - 1 + Value(nodes & 0x2); }
 Value value_to_tt(Value v, int ply);
 Value value_from_tt(Value v, int ply, int r50c);
-void  update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus);
+void  update_continuation_histories(Stack*            ss,
+                                    Piece             pc,
+                                    Square            to,
+                                    int               bonus,
+                                    PawnHistoryEntry* pawnEntry = nullptr,
+                                    int               pawnBonus = 0);
 void  update_quiet_histories(
    const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus);
 void update_all_stats(const Position& pos,
@@ -2217,21 +2222,146 @@ void update_all_stats(const Position& pos,
 }
 
 
+#ifdef USE_AVX2
+
+// A division by D of a product of two numbers up to D is a multiplication and a shift
+constexpr int LaneShift = 44;
+
+template<typename Entry>
+constexpr int lane_reciprocal() {
+    constexpr u64 D = Entry::Limit, R = ((u64(1) << LaneShift) + D - 1) / D;
+
+    static_assert(R <= std::numeric_limits<u32>::max(), "The limit is too small");
+    static_assert((R * D - (u64(1) << LaneShift)) * D * D < (u64(1) << LaneShift),
+                  "The quotient would not always be exact");
+    return int(u32(R));
+}
+
+// StatsEntry::operator<<() for five entries of the continuation histories (lanes 0 to 4) and one
+// of the pawn history (lane 5) at once. The bonus of the former comes in three factors, and the
+// last one depends on how many of the entries up to this one are positive.
+sf_always_inline void update_lanes(const std::array<ContinuationEntry*, 5>& entries,
+                                   PawnHistoryEntry&                        pawnEntry,
+                                   int                                      bonus,
+                                   int                                      pawnBonus,
+                                   __m256i                                  weights,
+                                   __m128i                                  multipliers,
+                                   __m256i                                  constant) {
+    __m128i values16 = _mm_cvtsi32_si128(u16(i16(*entries[0])));
+    values16         = _mm_insert_epi16(values16, i16(*entries[1]), 1);
+    values16         = _mm_insert_epi16(values16, i16(*entries[2]), 2);
+    values16         = _mm_insert_epi16(values16, i16(*entries[3]), 3);
+    values16         = _mm_insert_epi16(values16, i16(*entries[4]), 4);
+    values16         = _mm_insert_epi16(values16, i16(pawnEntry), 5);
+
+    // Count from lane to lane, each positive entry is -1. The low byte of a lane becomes the index
+    // of its multiplier, 5 for none, and the high byte asks for a zero.
+    __m128i index = _mm_cmpgt_epi16(values16, _mm_setzero_si128());
+    index         = _mm_add_epi16(index, _mm_slli_si128(index, 2));
+    index         = _mm_add_epi16(index, _mm_slli_si128(index, 4));
+    index         = _mm_add_epi16(index, _mm_slli_si128(index, 8));
+    index         = _mm_add_epi16(index, _mm_set1_epi16(-256 + 5));
+
+    // The products, divided by 65536 and rounded towards zero
+    const __m256i factors =
+      _mm256_madd_epi16(_mm256_cvtepu16_epi32(_mm_shuffle_epi8(multipliers, index)), weights);
+
+    __m256i change = _mm256_mullo_epi32(_mm256_set1_epi32(bonus), factors);
+    change         = _mm256_add_epi32(change, _mm256_srli_epi32(_mm256_srai_epi32(change, 31), 16));
+    change         = _mm256_add_epi32(_mm256_srai_epi32(change, 16), constant);
+    change         = _mm256_blend_epi32(change, _mm256_set1_epi32(pawnBonus), 1 << 5);
+
+    constexpr int C = ContinuationEntry::Limit, P = PawnHistoryEntry::Limit;
+    change = _mm256_min_epi32(change, _mm256_setr_epi32(C, C, C, C, C, P, 0, 0));
+    change = _mm256_max_epi32(change, _mm256_setr_epi32(-C, -C, -C, -C, -C, -P, 0, 0));
+
+    constexpr int RC = lane_reciprocal<ContinuationEntry>(),
+                  RP = lane_reciprocal<PawnHistoryEntry>();
+
+    const __m256i values  = _mm256_cvtepi16_epi32(values16);
+    const __m256i product = _mm256_madd_epi16(_mm256_abs_epi32(values), _mm256_abs_epi32(change));
+    const __m256i even    = _mm256_mul_epu32(product, _mm256_set1_epi32(RC));
+    const __m256i odd     = _mm256_mul_epu32(_mm256_srli_epi64(product, 32),
+                                             _mm256_setr_epi32(RC, 0, RC, 0, RP, 0, 0, 0));
+    const __m256i decay   = _mm256_blend_epi32(_mm256_srli_epi64(even, LaneShift),
+                                               _mm256_srli_epi64(odd, LaneShift - 32), 0b10101010);
+    const __m256i result =
+      _mm256_sub_epi32(_mm256_add_epi32(values, change), _mm256_sign_epi32(decay, values));
+    const __m128i result16 =
+      _mm_packs_epi32(_mm256_castsi256_si128(result), _mm256_extracti128_si256(result, 1));
+
+    *entries[0] = i16(_mm_extract_epi16(result16, 0));
+    *entries[1] = i16(_mm_extract_epi16(result16, 1));
+    *entries[2] = i16(_mm_extract_epi16(result16, 2));
+    *entries[3] = i16(_mm_extract_epi16(result16, 3));
+    *entries[4] = i16(_mm_extract_epi16(result16, 4));
+    pawnEntry   = i16(_mm_extract_epi16(result16, 5));
+}
+
+#endif
+
 // Updates the continuation histories for the move pairs formed by
 // the current move and the moves played in previous plies.
-void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
+// An entry of the pawn history learns along with them, if there is one.
+void update_continuation_histories(
+  Stack* ss, Piece pc, Square to, int bonus, PawnHistoryEntry* pawnEntry, int pawnBonus) {
     static constexpr std::array<ConthistBonus, 5> conthist_bonuses = {
       {{1, 511}, {2, 345}, {3, 151}, {4, 257}, {6, 203}}};
 
-    // All threads write to these entries, so that they are often in the cache of another core.
-    // Ask for every one of them before the first is worked on, then the waits overlap.
-    for (const auto [i, weight] : conthist_bonuses)
-        if (i <= 2 || !ss->inCheck)
-            prefetch(&(*(ss - i)->continuationHistory)[pc][to]);
-
     // Multipliers for positive history consistency
-    constexpr int CMHCMultipliers[] = {95, 98, 113, 108, 123, 119};
-    int           positiveCount     = 0;
+    static constexpr int CMHCMultipliers[] = {95, 98, 113, 108, 123, 119};
+    int                  positiveCount     = 0;
+
+#ifdef USE_AVX2
+    PieceToHistory* const t1 = (ss - 1)->continuationHistory;
+    PieceToHistory* const t2 = (ss - 2)->continuationHistory;
+    PieceToHistory* const t3 = (ss - 3)->continuationHistory;
+    PieceToHistory* const t4 = (ss - 4)->continuationHistory;
+    PieceToHistory* const t6 = (ss - 6)->continuationHistory;
+
+    // All entries at once, but not if the same kind of piece went to the same square twice: then
+    // the second update of the table has to see the first
+    if (!ss->inCheck && t1 != t3 && t2 != t4 && t2 != t6 && t4 != t6)
+    {
+        // Plies without a move have the table of the plies before the root. It does not learn.
+        const PieceToHistory* const none = (ss - ss->ply - 1)->continuationHistory;
+
+        PawnHistoryEntry  unusedPawn;
+        ContinuationEntry unused;
+        unusedPawn = 0;
+        unused     = 0;
+
+        const auto entry = [&](PieceToHistory* table) {
+            return table == none ? &unused : &(*table)[pc][to];
+        };
+
+        assert((ss - 1)->currentMove.is_ok() == (t1 != none));
+        assert((ss - 2)->currentMove.is_ok() == (t2 != none));
+        assert((ss - 3)->currentMove.is_ok() == (t3 != none));
+        assert((ss - 4)->currentMove.is_ok() == (t4 != none));
+        assert((ss - 6)->currentMove.is_ok() == (t6 != none));
+        assert(t1 == none || (t1 != t2 && t1 != t4 && t1 != t6));
+        assert(t3 == none || (t3 != t2 && t3 != t4 && t3 != t6));
+
+        constexpr auto W = conthist_bonuses;
+
+        return update_lanes({entry(t1), entry(t2), entry(t3), entry(t4), entry(t6)},
+                            pawnEntry ? *pawnEntry : unusedPawn, bonus, pawnBonus,
+                            _mm256_setr_epi32(W[0].weight, W[1].weight, W[2].weight, W[3].weight,
+                                              W[4].weight, 0, 0, 0),
+                            _mm_setr_epi8(char(CMHCMultipliers[5]), char(CMHCMultipliers[4]),
+                                          char(CMHCMultipliers[3]), char(CMHCMultipliers[2]),
+                                          char(CMHCMultipliers[1]), char(CMHCMultipliers[0]), 0, 0,
+                                          0, 0, 0, 0, 0, 0, 0, 0),
+                            _mm256_setr_epi32(73, 0, 0, 0, 0, 0, 0, 0));
+    }
+#endif
+
+    // One after the other. All threads write to the entries, so that they are often in the cache
+    // of another core: ask for all of them before the first is worked on, then the waits overlap.
+    for (const auto [i, w] : conthist_bonuses)
+        if (!ss->inCheck || i <= 2)
+            prefetch(&(*(ss - i)->continuationHistory)[pc][to]);
 
     for (const auto [i, weight] : conthist_bonuses)
     {
@@ -2248,6 +2378,9 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
             historyEntry << divide<65536>(bonus * weight * multiplier) + 73 * (i < 2);
         }
     }
+
+    if (pawnEntry)
+        *pawnEntry << pawnBonus;
 }
 
 // Updates move sorting heuristics
@@ -2267,9 +2400,8 @@ void update_quiet_histories(
     if (ss->ply < LOW_PLY_HISTORY_SIZE)
         workerThread.lowPlyHistory[ss->ply][move.raw()] << divide<1024>(bonus * 734);
 
-    update_continuation_histories(ss, pc, to, divide<1024>(bonus * 795));
-
-    pawnEntry << divide<1024>(bonus * (bonus > -5 ? 1056 : 423));
+    update_continuation_histories(ss, pc, to, divide<1024>(bonus * 795), &pawnEntry,
+                                  divide<1024>(bonus * (bonus > -5 ? 1056 : 423)));
 }
 }
 

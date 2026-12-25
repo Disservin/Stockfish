@@ -54,6 +54,8 @@ static_assert((CORRHIST_BASE_SIZE & (CORRHIST_BASE_SIZE - 1)) == 0,
 // when we update values with the << operator
 template<typename T, int D, bool Shared = false>
 struct StatsEntry {
+    static constexpr int Limit = D;
+
     static_assert(std::is_integral_v<T> && std::is_signed_v<T>, "Not a signed integer type");
     static_assert(D > 0 && D <= std::numeric_limits<T>::max()
                     && D <= std::numeric_limits<int>::max() / D,
@@ -143,7 +145,8 @@ auto& capture_entry(History& history, const Position& pos, Move m, Bitboard thre
 }
 
 // PieceToHistory is like ButterflyHistory but is addressed by a move's [piece][to]
-using PieceToHistory = AtomicStats<i16, 30000, PIECE_NB, SQUARE_NB>;
+using PieceToHistory    = AtomicStats<i16, 30000, PIECE_NB, SQUARE_NB>;
+using ContinuationEntry = StatsEntry<i16, 30000, true>;
 
 // ContinuationHistory is the combined history of a given pair of moves, usually
 // the current one given a previous one. The nested history table is based on
@@ -152,6 +155,7 @@ using ContinuationHistory = MultiArray<PieceToHistory, PIECE_NB, SQUARE_NB>;
 
 // PawnHistory is addressed by the pawn structure and a move's [piece][to]
 using PawnHistory = DynStats<AtomicStats<i16, 8192, PIECE_NB, SQUARE_NB>, PAWN_HISTORY_BASE_SIZE>;
+using PawnHistoryEntry = StatsEntry<i16, 8192, true>;
 
 // Correction histories record differences between the static evaluation of
 // positions and their search score. It is used to improve the static evaluation
