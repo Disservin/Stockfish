@@ -183,9 +183,6 @@ void FullThreats::append_active_indices(Color perspective, const Position& pos, 
 //     slope * from + rest[from] + (number of attacked squares below the target),
 // where the last term has a closed form for sliders and is a popcount of 8 jumps for knights.
 struct alignas(64) ThreatVectorTables {
-    // Byte order of the vectors: dirties 0-7 for the first perspective, 0-7 for the second one,
-    // 8-15 for the first, 8-15 for the second, so that unpacklo / unpackhi separate them.
-    std::array<u8, 64>  squares{}, pieces{};
     std::array<u8, 64>  knightValid{};  // [from]: which of the 8 jumps stay on the board
     std::array<u8, 64>  knightBelow{};  // [(to - from) % 64]: the jumps to lower squares than this
     std::array<u8, 64>  restKnight{}, restBishop{}, restPawn{};
@@ -198,14 +195,6 @@ struct alignas(64) ThreatVectorTables {
 
 constexpr ThreatVectorTables init_threat_vector_tables() {
     ThreatVectorTables t{};
-
-    for (int i = 0; i < 32; ++i)
-    {
-        const int dirty   = (i & 7) + (i & 16) / 2;
-        t.squares[i]      = u8(4 * dirty);
-        t.squares[i + 32] = u8(4 * dirty + 1);
-        t.pieces[i]       = u8(4 * dirty + 2);
-    }
 
     constexpr int jumps[8] = {-17, -15, -10, -6, 6, 10, 15, 17};
     for (int j = 0; j < 8; ++j)
@@ -303,18 +292,17 @@ sf_always_inline void append_changed_indices_vector(const u32 (&orient)[N],
     const __m256i one   = _mm256_set1_epi8(1);
     const __m256i seven = _mm256_set1_epi8(7);
 
-    const auto* dirties = reinterpret_cast<const u32*>(diff.list.begin());
-    const int   count   = diff.list.ssize();
-
-    for (int i = 0; i < count; i += 16)
+    for (int i = 0; i < diff.count; i += 16)
     {
-        const __m512i raw     = _mm512_loadu_si512(dirties + i);
-        const __m512i squares = _mm512_permutexvar_epi8(load(t.squares), raw);
-        const __m256i pieces  = _mm256_xor_si256(
-          _mm512_castsi512_si256(_mm512_permutexvar_epi8(load(t.pieces), raw)), pairSwap);
-
-        const __m256i from = _mm256_xor_si256(_mm512_castsi512_si256(squares), flip);
-        const __m256i to   = _mm256_xor_si256(_mm512_extracti64x4_epi64(squares, 1), flip);
+        // Order of the bytes: threats 0-7 for the first perspective, 0-7 for the second one,
+        // 8-15 for the first, 8-15 for the second, so that unpacklo / unpackhi separate them.
+        const auto twice = [&](const auto& a) {
+            const __m128i v = _mm_load_si128(reinterpret_cast<const __m128i*>(a.data() + i));
+            return _mm256_permute4x64_epi64(_mm256_castsi128_si256(v), 0b01010000);
+        };
+        const __m256i from   = _mm256_xor_si256(twice(diff.from), flip);
+        const __m256i to     = _mm256_xor_si256(twice(diff.to), flip);
+        const __m256i pieces = _mm256_xor_si256(twice(diff.pieces), pairSwap);
 
         const __m256i fromFile = _mm256_and_si256(from, seven);
         const __m256i toFile   = _mm256_and_si256(to, seven);
@@ -385,8 +373,8 @@ sf_always_inline void append_changed_indices_vector(const u32 (&orient)[N],
               _mm256_maddubs_epi16(slot_from, _mm256_permutexvar_epi16(piece_small, scale)));
         };
 
-        const u32 lanes  = count - i >= 16 ? 0xFFFF : (1U << (count - i)) - 1;
-        const u32 add    = _mm512_movepi32_mask(raw);
+        const u32 lanes  = _bzhi_u32(0xFFFF, diff.count - i);
+        const u32 add    = lanes ^ _bzhi_u32(lanes, std::max(diff.removed - i, 0));
         const u32 useful = ~u32(excluded);
 
         const auto append = [&](int side, __m256i indices, u32 valid) {

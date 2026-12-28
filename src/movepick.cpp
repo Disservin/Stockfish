@@ -31,6 +31,7 @@
 #include "bitboard.h"
 #include "misc.h"
 #include "position.h"
+#include "search.h"
 
 namespace Stockfish {
 
@@ -186,18 +187,16 @@ MovePicker::MovePicker(const Position&              p,
                        const ButterflyHistory*      mh,
                        const LowPlyHistory*         lph,
                        const CapturePieceToHistory* cph,
-                       const PieceToHistory**       ch,
                        const SharedHistories*       sh,
-                       int                          pl) :
+                       const Search::Stack*         stack) :
     pos(p),
     mainHistory(mh),
     lowPlyHistory(lph),
     captureHistory(cph),
-    continuationHistory(ch),
     sharedHistory(sh),
+    ss(stack),
     ttMove(ttm),
-    depth(d),
-    ply(pl) {
+    depth(d) {
 
     first_stage = pos.checkers() ? EVASION : depth > 0 ? GOOD_CAPTURE : QSEARCH;
 
@@ -218,6 +217,11 @@ MovePicker::MovePicker(const Position& p, Move ttm, int th, const CapturePieceTo
     stage       = ttm && pos.capture_stage(ttm) && pos.legal(ttm) ? TT : INIT_FIRST_STAGE;
 }
 
+// The continuation history of the move that was made i plies before this position
+inline const PieceToHistory& MovePicker::continuation_history(int i) const {
+    return *(ss - i)->continuationHistory;
+}
+
 // The six rows of 64 squares in the histories that count for the quiet moves of a piece
 std::array<const char*, 6> MovePicker::history_rows(Piece pc) const {
 
@@ -225,23 +229,20 @@ std::array<const char*, 6> MovePicker::history_rows(Piece pc) const {
         static_assert(sizeof(row) == 2 * SQUARE_NB);
         return reinterpret_cast<const char*>(&row);
     };
-    const auto& ch = continuationHistory;
 
-    return {address(sharedHistory->pawn_entry(pos)[pc]),
-            address((*ch[0])[pc]),
-            address((*ch[1])[pc]),
-            address((*ch[2])[pc]),
-            address((*ch[3])[pc]),
-            address((*ch[5])[pc])};
+    return {address(sharedHistory->pawn_entry(pos)[pc]), address(continuation_history(1)[pc]),
+            address(continuation_history(2)[pc]),        address(continuation_history(3)[pc]),
+            address(continuation_history(4)[pc]),        address(continuation_history(6)[pc])};
 }
 
 // The scores of the quiet moves need these rows for every type of piece we have, all at once,
-// and most of them have to come from far away.
-void MovePicker::prefetch_history_rows() const {
+// and most of them have to come from far away. Always inline, because GCC 12 and 13 drop every
+// call of a function that does nothing but prefetch.
+sf_always_inline void MovePicker::prefetch_history_rows() const {
 
     const Color us = pos.side_to_move();
 
-    for (PieceType pt = PAWN; pt <= KING; ++pt)
+    ROLLED_FOR (PieceType pt = PAWN; pt <= KING; ++pt)
         if (pos.pieces(us, pt))
             for (const char* row : history_rows(make_piece(us, pt)))
             {
@@ -253,7 +254,7 @@ void MovePicker::prefetch_history_rows() const {
 // Generates captures or evasions and assigns a numerical value to each move, used for ordering.
 // Captures are ordered by Most Valuable Victim (MVV), preferring captures with a good history.
 template<GenType Type>
-void MovePicker::generate_and_score() {
+sf_never_inline void MovePicker::generate_and_score() {
 
     static_assert(Type == CAPTURES || Type == EVASIONS, "Wrong type");
 
@@ -262,7 +263,7 @@ void MovePicker::generate_and_score() {
     [[maybe_unused]] const Bitboard threats = n ? pos.threats_by(ALL_PIECES) : 0;
 
     const auto* mainHist = Type == EVASIONS ? &(*mainHistory)[pos.side_to_move()] : nullptr;
-    const auto* ch0      = Type == EVASIONS ? continuationHistory[0] : nullptr;
+    const auto* ch0      = Type == EVASIONS ? &continuation_history(1) : nullptr;
 
     // The largest key is found on the way. To read the keys back in blocks right after they have
     // been written one by one would have to wait for all these writes.
@@ -297,7 +298,7 @@ void MovePicker::generate_and_score() {
 
 #ifdef USE_AVX512ICL
 // Generates all quiet moves and scores them, 16 at a time
-void MovePicker::generate_quiets() {
+sf_never_inline void MovePicker::generate_quiets() {
 
     const Color us = pos.side_to_move();
 
@@ -386,7 +387,7 @@ void MovePicker::generate_quiets() {
 // Generates all quiet moves in the order of generate<QUIETS>() and scores them where they are
 // made: what depends only on the piece and on the square it leaves is added up once, and what
 // concerns only a few moves is added to these afterwards.
-void MovePicker::generate_quiets() {
+sf_never_inline void MovePicker::generate_quiets() {
 
     pos.ensure_check_info();
 
@@ -407,13 +408,10 @@ void MovePicker::generate_quiets() {
 
     // The first cells of our pieces
     const Piece     none = make_piece(us, NO_PIECE_TYPE);
-    const auto&     ch   = continuationHistory;
-    const QuietSums sums{&sharedHistory->pawn_entry(pos)[none][SQ_A1],
-                         &(*ch[0])[none][SQ_A1],
-                         &(*ch[1])[none][SQ_A1],
-                         &(*ch[2])[none][SQ_A1],
-                         &(*ch[3])[none][SQ_A1],
-                         &(*ch[5])[none][SQ_A1]};
+    const QuietSums sums{
+      &sharedHistory->pawn_entry(pos)[none][SQ_A1], &continuation_history(1)[none][SQ_A1],
+      &continuation_history(2)[none][SQ_A1],        &continuation_history(3)[none][SQ_A1],
+      &continuation_history(4)[none][SQ_A1],        &continuation_history(6)[none][SQ_A1]};
 
     // Bonus for a piece that is attacked by a lesser one
     const auto standing = [&](PieceType pt, Square from) {
@@ -576,11 +574,12 @@ void MovePicker::generate_quiets() {
 // key is not that of the first move already
 void MovePicker::finish_quiets(int best) {
 
+    const int ply = ss->ply;
     if (ply < LOW_PLY_HISTORY_SIZE)
         for (int i = 0; i < count; ++i)
             keys[i] += KeyScale * (8 * (*lowPlyHistory)[ply][moves[i].raw()] / (1 + ply));
 
-    out.fill(0);
+    out = {};
 
     if (ply < LOW_PLY_HISTORY_SIZE || (best != NoKey && keys[-best & (KeyScale - 1)] != best))
         best = largest_key_below(FirstKey);
@@ -606,16 +605,19 @@ int MovePicker::largest_key_below(int key) const {
 
 // Takes the next move out of the list and looks for the one after it right away: that is done
 // beside the search of the move.
-Move MovePicker::next_in_order() {
+sf_always_inline Move MovePicker::next_in_order() {
 
     const Move move = moves[-nextKey & (KeyScale - 1)];
     nextKey         = largest_key_below(nextKey);
     return move;
 }
 
+// The same for the captures, which are taken out in next_move() itself
+sf_never_inline Move MovePicker::next_capture() { return next_in_order(); }
+
 // Returns the best quiet move that is not out yet and has a score of more than the given one,
 // but never the TT move.
-Move MovePicker::best_quiet(int score) {
+sf_never_inline Move MovePicker::best_quiet(int score) {
 
     while (nextKey > KeyScale * score)
     {
@@ -666,7 +668,7 @@ Move MovePicker::select(Pred filter) {
     while (nextKey != NoKey)
     {
         const int  score = score_of(nextKey);
-        const Move move  = next_in_order();
+        const Move move  = next_capture();
 
         if (move != ttMove && filter(move, score))
             return move;
@@ -693,18 +695,24 @@ dispatch:
     case INIT_FIRST_STAGE :
         if (first_stage == EVASION)
             generate_and_score<EVASIONS>();
-        else
+        else if (first_stage == GOOD_CAPTURE)
         {
             // The quiet moves come next, if no capture is good enough
-            if (first_stage == GOOD_CAPTURE && !skipQuiets)
+            if (!skipQuiets)
                 prefetch_history_rows();
             generate_and_score<CAPTURES>();
+
+            stage = GOOD_CAPTURE;
+            goto good_capture;
         }
+        else
+            generate_and_score<CAPTURES>();
 
         stage = first_stage;
         goto dispatch;
 
     case GOOD_CAPTURE :
+good_capture:
         if (const Move move = select([&](Move m, int score) {
                 if (pos.see_ge(m, -score / 18))
                     return true;
@@ -779,6 +787,6 @@ dispatch:
     }
 }
 
-void MovePicker::skip_quiet_moves() { skipQuiets = true; }
+void MovePicker::skip_quiet_moves(bool skip) { skipQuiets |= skip; }
 
 }  // namespace Stockfish

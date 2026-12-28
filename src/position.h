@@ -48,14 +48,22 @@ struct alignas(64) StateInfo {
     Key    pawnKey;
     Key    nonPawnKey[COLOR_NB];
     Value  nonPawnMaterial[COLOR_NB];
-    int    castlingRights;
     int    rule50;
     u16    repWindow;
+    u8     castlingRights;
     Square epSquare;
+
+    // Layer stack of the network by side to move and piece-square block by perspective.
+    // Only captures and promotions change them.
+    std::array<u8, COLOR_NB> netStack;
+    std::array<u8, COLOR_NB> netBlock;
 
     // Recomputed by every move, but read together with the fields above
     Piece capturedPiece;
-    int   repetition;
+    i16   repetition;
+
+    // The placements either side has left since the last irreversible move, one bit each
+    u64 leftPlacements;
 
     // Not copied when making a move (will be recomputed anyhow). A null move keeps the
     // fields up to and including piecePlacement.
@@ -156,9 +164,13 @@ class Position {
     Key key() const;
     Key prefetch_key(Move m) const;
     Key material_key() const;
-    Key pawn_key() const;
-    Key minor_piece_key() const;
-    Key non_pawn_key(Color c) const;
+    int net_stack() const;
+    int net_block(Color perspective) const;
+
+    const std::array<u8, COLOR_NB>& net_blocks() const;
+    Key                             pawn_key() const;
+    Key                             minor_piece_key() const;
+    Key                             non_pawn_key(Color c) const;
 
     // Other properties of the position
     Color side_to_move() const;
@@ -166,6 +178,7 @@ class Position {
     bool  is_chess960() const;
     bool  is_draw(int ply) const;
     bool  is_repetition(int ply) const;
+    bool  may_repeat() const;
     bool  upcoming_repetition(int ply) const;
     bool  has_repeated() const;
     int   rule50_count() const;
@@ -190,12 +203,14 @@ class Position {
     void set_castling_right(Color c, Square rfrom);
     Key  compute_material_key() const;
     void set_state() const;
+    void set_material_info() const;
     void clear_extra_bitboards() const;
     void compute_check_info() const;
     void compute_threats() const;
 
     // Other helpers
     bool exchange_ge(Square from, Square to, int swap) const;
+    bool play_exchange(Square from, Square to, int swap) const;
     bool gives_special_check(Move m) const;
     template<bool PutPiece, bool ComputeRay = true, class NoRaysContaining = std::nullptr_t>
     void update_piece_threats(Piece               pc,
@@ -212,7 +227,8 @@ class Position {
                      DirtyThreats* const dts = nullptr,
                      DirtyPiece* const   dp  = nullptr);
     template<bool AfterMove = false>
-    Key adjust_key50(Key k) const;
+    static Key           adjust_key50(Key k, int rule50);
+    static constexpr u64 placement_bit(Key nonPawnKey) { return u64(1) << (nonPawnKey >> 58); }
 
     // Data members. What every node needs lies in the first four cache lines.
     alignas(64) std::array<Piece, SQUARE_NB> board;
@@ -371,16 +387,28 @@ inline const Bitboard* Position::all_threats() const {
     return st->threats;
 }
 
-inline Key Position::key() const { return adjust_key50(st->key); }
+inline Key Position::key() const { return adjust_key50(st->key, st->rule50); }
 
 template<bool AfterMove>
-inline Key Position::adjust_key50(Key k) const {
-    return st->rule50 < 14 - AfterMove ? k : k ^ make_key((st->rule50 - (14 - AfterMove)) / 8) << 1;
+inline Key Position::adjust_key50(Key k, int rule50) {
+    return rule50 < 14 - AfterMove ? k : k ^ make_key((rule50 - (14 - AfterMove)) / 8) << 1;
+}
+
+// Whether the opponent is back where he was before one of his earlier moves. If not, there can be
+// no upcoming repetition.
+inline bool Position::may_repeat() const {
+    return st->leftPlacements & placement_bit(st->nonPawnKey[~sideToMove]);
 }
 
 inline Key Position::pawn_key() const { return st->pawnKey ^ sideToMove; }
 
 inline Key Position::material_key() const { return st->materialKey; }
+
+inline int Position::net_stack() const { return st->netStack[sideToMove]; }
+
+inline int Position::net_block(Color perspective) const { return st->netBlock[perspective]; }
+
+inline const std::array<u8, COLOR_NB>& Position::net_blocks() const { return st->netBlock; }
 
 inline Key Position::minor_piece_key() const { return st->minorPieceKey ^ sideToMove; }
 

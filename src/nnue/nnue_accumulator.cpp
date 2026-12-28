@@ -363,7 +363,7 @@ sf_always_inline void prefetch_tile(const i8* row, usize j) {
 [[maybe_unused]] void prefetch_tile(const i8*, usize) {}
     #endif
 
-    #if !defined(USE_PAIRED_WIDENING_ADD)
+    #if !defined(USE_PAIRED_WIDENING_ADD) && !defined(USE_EVEN_ODD_WIDENING)
 template<int sign>
 sf_always_inline Tile apply_feature_single([[maybe_unused]] IndexType j, Tile acc, const i8* data) {
     static_assert(sign == +1 || sign == -1);
@@ -588,18 +588,57 @@ sf_never_inline void update_accumulator(const i16* from, i16* to, RowLists& list
 
         store_tile(j, to, acc);
     }
-#else
+#elif defined(USE_EVEN_ODD_WIDENING)
+    // Every row to subtract goes with one to add, what is left over is multiplied by its sign
+    const int   pairs    = std::min(removed, count - removed);
+    const int   rest     = count - 2 * pairs;
+    const i8**  restRows = &rows[removed > pairs ? pairs : removed + pairs];
+    const vec_t sign     = vec_set_8(removed > pairs ? -1 : +1);
+
+    const auto weights = [](const i8* row, IndexType k) {
+        return vec_load(reinterpret_cast<const vec_t*>(row) + k / 2);
+    };
+
     ROLLED_FOR (IndexType j = 0; j < Dimensions; increment_index(j))
     {
         Tile acc = load_tile(j, from);
 
-        for (int i = 0; i < removed; ++i)
-            acc = apply_feature_single<-1>(j, acc, rows[i] + j);
-        for (int i = removed; i < count; ++i)
-            acc = apply_feature_single<+1>(j, acc, rows[i] + j);
+        ROLLED_FOR (int i = 0; i < pairs; ++i)
+        {
+            const i8 *removedRow = rows[i] + j, *addedRow = rows[removed + i] + j;
+            UNROLLED_FOR (IndexType k = 0; k < Tiling::NumRegs; k += 2)
+            {
+                const vec_t w0 = weights(removedRow, k), w1 = weights(addedRow, k);
+                acc[k]     = vec_add_16(acc[k], vec_subw_even(w1, w0));
+                acc[k + 1] = vec_add_16(acc[k + 1], vec_subw_odd(w1, w0));
+            }
+        }
+
+        ROLLED_FOR (int i = 0; i < rest; ++i)
+        {
+            const i8* row = restRows[i] + j;
+            UNROLLED_FOR (IndexType k = 0; k < Tiling::NumRegs; k += 2)
+            {
+                const vec_t w = weights(row, k);
+                acc[k]        = vec_maddw_even(acc[k], w, sign);
+                acc[k + 1]    = vec_maddw_odd(acc[k + 1], w, sign);
+            }
+        }
 
         store_tile(j, to, acc);
     }
+#else
+ROLLED_FOR (IndexType j = 0; j < Dimensions; increment_index(j))
+{
+    Tile acc = load_tile(j, from);
+
+    for (int i = 0; i < removed; ++i)
+        acc = apply_feature_single<-1>(j, acc, rows[i] + j);
+    for (int i = removed; i < count; ++i)
+        acc = apply_feature_single<+1>(j, acc, rows[i] + j);
+
+    store_tile(j, to, acc);
+}
 #endif
 }
 
@@ -703,11 +742,12 @@ void update_accumulator_incremental_both(const FeatureTransformer& featureTransf
       white_ksq, black_ksq, target_state.dirtyPawnPairs, thr_removed[WHITE], thr_added[WHITE],
       thr_removed[BLACK], thr_added[BLACK], threat_pp_base, pf_stride);
 
+    PSQFeatureSet::append_changed_indices_both(white_ksq, black_ksq, target_state.dirtyPiece,
+                                               psq_removed[WHITE], psq_added[WHITE],
+                                               psq_removed[BLACK], psq_added[BLACK]);
+
     for (Color c : {WHITE, BLACK})
     {
-        PSQFeatureSet::append_changed_indices(c, c == WHITE ? white_ksq : black_ksq,
-                                              target_state.dirtyPiece, psq_removed[c],
-                                              psq_added[c]);
         update_accumulator(computed.accumulation[c].data(), target_state.accumulation[c].data(),
                            featureTransformer.psq_weights(c == WHITE ? whiteBlock : blackBlock),
                            threat_pp_base, psq_removed[c], psq_added[c], thr_removed[c],

@@ -64,6 +64,12 @@ namespace Stockfish::Eval::NNUE::SIMD {
     #define USE_PAIRED_WIDENING_ADD
 #endif
 
+// LoongArch adds or subtracts the even or the odd bytes of two vectors as 16-bit numbers with one
+// instruction. So two weight rows need as many as one row whose weights are widened first.
+#if defined(USE_LASX) || defined(USE_LSX)
+    #define USE_EVEN_ODD_WIDENING
+#endif
+
 // Without dot product instructions the sparse layer sums up four blocks in 16 bits before it
 // widens them. See AffineTransformSparseInput::propagate_by_fours().
 #if defined(USE_AVX2) && !defined(USE_AVX512) && !defined(USE_VNNI)
@@ -255,6 +261,11 @@ inline __m256i lasx_packus_32(__m256i a, __m256i b) {
     #define vec_packus_16(a, b) lasx_packus_16(a, b)
     #define vec_nnz(a) lasx_vec_nnz(a)
     #define vec_convert_8_16(a) lasx_cvtepi8_epi16(a)
+    #define vec_set_8(a) __lasx_xvreplgr2vr_b(a)
+    #define vec_subw_even(a, b) __lasx_xvsubwev_h_b(a, b)
+    #define vec_subw_odd(a, b) __lasx_xvsubwod_h_b(a, b)
+    #define vec_maddw_even(acc, a, b) __lasx_xvmaddwev_h_b(acc, a, b)
+    #define vec_maddw_odd(acc, a, b) __lasx_xvmaddwod_h_b(acc, a, b)
     #define vec_mulhi_8 __lasx_xvmuh_bu
     #define vec_srli_8 __lasx_xvsrli_b
 
@@ -328,6 +339,12 @@ inline __m128i vec_convert_8_16(u64 x) {
     __m128i v = __lsx_vldrepl_d(reinterpret_cast<const void*>(&x), 0);
     return __lsx_vsllwil_h_b(v, 0);
 }
+
+    #define vec_set_8(a) __lsx_vreplgr2vr_b(a)
+    #define vec_subw_even(a, b) __lsx_vsubwev_h_b(a, b)
+    #define vec_subw_odd(a, b) __lsx_vsubwod_h_b(a, b)
+    #define vec_maddw_even(acc, a, b) __lsx_vmaddwev_h_b(acc, a, b)
+    #define vec_maddw_odd(acc, a, b) __lsx_vmaddwod_h_b(acc, a, b)
 
     #define vec_mulhi_8 __lsx_vmuh_bu
     #define vec_srli_8 __lsx_vsrli_b

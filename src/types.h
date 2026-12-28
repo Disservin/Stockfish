@@ -350,9 +350,22 @@ struct DirtyThreat {
 
 using DirtyThreatList = ValueList<DirtyThreat, 96>;
 
+    #ifdef USE_AVX512ICL
+// First all threats that are gone, then the new ones. Usually written and read back as whole
+// vectors: a vector that is put together from several stores cannot be loaded before all of them
+// have left the store queue.
+struct alignas(64) DirtyThreats {
+    static constexpr int MaxSize = 128;
+
+    std::array<u8, MaxSize> from, to;  // squares of the attacker and of its victim
+    std::array<u8, MaxSize> pieces;    // attacker << 4 | victim
+    int                     removed = 0, count = 0;
+};
+    #else
 struct DirtyThreats {
     DirtyThreatList list;
 };
+    #endif
 
 struct DirtyPawnPairs {
     Bitboard before[COLOR_NB];

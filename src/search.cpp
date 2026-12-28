@@ -71,6 +71,20 @@ inline int lmr_history(int history, int depth) {
     return int(i64(history) * Multipliers[std::min(depth, 16)] / Scale);
 }
 
+inline int all_node_reduction(int r, int depth) {
+    // r * 268 / (256 * depth + 286) by a rounded up reciprocal. That is exact
+    // as long as numerator times divisor stays below 2^40.
+    constexpr i64         Scale       = i64(1) << 40;
+    static constexpr auto Multipliers = [] {
+        std::array<int, MAX_PLY> table{};
+        for (int d = 1; d < MAX_PLY; ++d)
+            table[d] = int((Scale + 256 * d + 285) / (256 * d + 286));
+        return table;
+    }();
+    assert(depth > 0 && depth < MAX_PLY && std::abs(r) < 60000);
+    return int(i64(r * 268) * Multipliers[depth] / Scale);
+}
+
 namespace TB = Tablebases;
 
 void syzygy_extend_pv(const OptionsMap&            options,
@@ -774,8 +788,7 @@ void Search::Worker::do_move(
     prefetch(&(*(&ss - 3)->continuationCorrectionHistory)[pc][to]);
     prefetch(&(*(&ss - 5)->continuationCorrectionHistory)[pc][to]);
 
-    if (capture)
-        ss.captureEntry = &capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
+    ss.captureEntry = &capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
 
     ++nodes;
 
@@ -851,7 +864,7 @@ Value Search::Worker::search(
     assert(!(PvNode && cutNode));
 
     // Check if we have an upcoming move that draws by repetition
-    if (!rootNode && alpha < VALUE_DRAW && pos.upcoming_repetition(ss->ply))
+    if (!rootNode && (pos.may_repeat() & (alpha < VALUE_DRAW)) && pos.upcoming_repetition(ss->ply))
     {
         alpha = value_draw(nodes);
         if (alpha >= beta)
@@ -1228,13 +1241,8 @@ moves_loop:  // When in check, search starts here
         && !is_decisive(beta) && is_valid(ttData.value) && !is_decisive(ttData.value) && !seekMate)
         return probCutBeta;
 
-    const PieceToHistory* contHist[] = {
-      (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
-      (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
-
-
-    MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
-                  &sharedHistory, ss->ply);
+    MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory,
+                  &sharedHistory, ss);
 
     value = bestValue;
 
@@ -1288,8 +1296,8 @@ moves_loop:  // When in check, search starts here
             && !is_loss(bestValue))
         {
             // Skip quiet moves if movecount exceeds our threshold
-            if (moveCount >= (3 + depth * depth) / (2 - improving))
-                mp.skip_quiet_moves();
+            // (moveCount >= (3 + depth * depth) / (2 - improving), without the division)
+            mp.skip_quiet_moves((moveCount + 1) * (2 - improving) > 3 + depth * depth);
 
             // Reduced depth of the next LMR search
             int lmrDepth = newDepth - r / 1024;
@@ -1319,8 +1327,8 @@ moves_loop:  // When in check, search starts here
             }
             else if (!ss->followPV || !PvNode)
             {
-                int history = (961 * (*contHist[0])[movedPiece][move.to_sq()]
-                               + 923 * (*contHist[1])[movedPiece][move.to_sq()]
+                int history = (961 * (*(ss - 1)->continuationHistory)[movedPiece][move.to_sq()]
+                               + 923 * (*(ss - 2)->continuationHistory)[movedPiece][move.to_sq()]
                                + 1012 * sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()])
                             / 1024;
 
@@ -1448,40 +1456,41 @@ moves_loop:  // When in check, search starts here
             r -= moveCount * 70;
             r -= std::abs(correctionValue) / 25622;
 
+            // Many of the conditions below hold about every second time, and a jump that cannot be
+            // foretold takes longer than what it leaves out. So they are factors.
+
             // Increase reduction for cut nodes
-            if (cutNode)
-                r += 4267 + 1031 * !ttData.move;
+            r += cutNode * (4267 + 1031 * !ttData.move);
 
             // Increase reduction if ttMove is a capture
-            if (ttCapture)
-                r += 1057;
+            r += 1057 * ttCapture;
 
             // Increase reduction if next ply has a lot of fail high
-            if ((ss + 1)->cutoffCnt > 1)
-                r += 257 + 1061 * ((ss + 1)->cutoffCnt > 2) + 1154 * allNode;
+            const int cutoffs = (ss + 1)->cutoffCnt;
+            r += (257 + 1154 * allNode) * (cutoffs > 1) + 1061 * (cutoffs > 2);
 
             // For first picked move (ttMove) reduce reduction
-            else if (move == ttData.move)
-                r -= 1909;
+            r -= 1909 * ((move == ttData.move) & (cutoffs <= 1));
 
             if (capture)
                 ss->statScore =
                   (973 * int(PieceValue[pos.captured_piece()]) + 124 * *ss->captureEntry) / 128;
             else
+            {
                 ss->statScore = (2236 * mainHistory[us][move.raw()]
-                                 + 1160 * (*contHist[0])[movedPiece][move.to_sq()]
-                                 + 1082 * (*contHist[1])[movedPiece][move.to_sq()])
+                                 + 1160 * (*(ss - 1)->continuationHistory)[movedPiece][move.to_sq()]
+                                 + 1082 * (*(ss - 2)->continuationHistory)[movedPiece][move.to_sq()])
                               / 1024;
+
+                if (alpha != -VALUE_INFINITE && !is_decisive(alpha))
+                    r += 3 * std::clamp(alpha - eval, -64, 96);
+            }
 
             // Decrease/increase reduction for moves with a good/bad history
             r -= ss->statScore * 429 / 4096;
 
-            if (!capture && alpha != -VALUE_INFINITE && !is_decisive(alpha))
-                r += 3 * std::clamp(alpha - eval, -64, 96);
-
             // Scale up reductions for expected ALL nodes
-            if (allNode)
-                r += r * 268 / (256 * depth + 286);
+            r += allNode * all_node_reduction(r, depth);
 
             // When seeking a mate, reduce non-checking moves more and checking moves less
             if (seekMate && r > 0)
@@ -1739,7 +1748,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     assert(PvNode || (alpha == beta - 1));
 
     // Check if we have an upcoming move that draws by repetition
-    if (alpha < VALUE_DRAW && pos.upcoming_repetition(ss->ply))
+    if ((pos.may_repeat() & (alpha < VALUE_DRAW)) && pos.upcoming_repetition(ss->ply))
     {
         alpha = value_draw(nodes);
         if (alpha >= beta)
@@ -1822,15 +1831,13 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         futilityBase = ss->staticEval + 316;
     }
 
-    const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
-
     Square prevSq = (ss - 1)->currentMove.is_ok() ? (ss - 1)->currentMove.to_sq() : SQ_NONE;
 
     // Initialize a MovePicker object for the current position, and prepare
     // to search the moves. We presently use two stages of move generator in
     // quiescence search: captures, or evasions only when in check.
     MovePicker mp(pos, ttData.move, DEPTH_QS, &mainHistory, &lowPlyHistory, &captureHistory,
-                  contHist, &sharedHistory, ss->ply);
+                  &sharedHistory, ss);
 
     // Step 5. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -2082,8 +2089,7 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
         if ((ss - i)->currentMove.is_ok())
         {
             auto& historyEntry = (*(ss - i)->continuationHistory)[pc][to];
-            if (historyEntry > 0)
-                positiveCount++;
+            positiveCount += historyEntry > 0;
 
             int multiplier = CMHCMultipliers[positiveCount];
             historyEntry << bonus * weight * multiplier / 65536 + 73 * (i < 2);
