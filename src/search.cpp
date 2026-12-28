@@ -31,6 +31,7 @@
 #include <memory>
 #include <ratio>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "bitboard.h"
@@ -76,12 +77,14 @@ inline int all_node_reduction(int r, int depth) {
     // as long as numerator times divisor stays below 2^40.
     constexpr i64         Scale       = i64(1) << 40;
     static constexpr auto Multipliers = [] {
-        std::array<int, MAX_PLY> table{};
-        for (int d = 1; d < MAX_PLY; ++d)
+        std::array<int, MAX_PLY + 4> table{};
+        for (int d = 1; d < int(table.size()); ++d)
             table[d] = int((Scale + 256 * d + 285) / (256 * d + 286));
         return table;
     }();
-    assert(depth > 0 && depth < MAX_PLY && std::abs(r) < 60000);
+    // A node begins with a depth below MAX_PLY. The hindsight rules can add three plies
+    // and the singular search one.
+    assert(depth > 0 && usize(depth) < Multipliers.size() && std::abs(r) < 60000);
     return int(divide<Scale>(i64(r * 268) * Multipliers[depth]));
 }
 
@@ -320,7 +323,8 @@ Search::Worker::Worker(SharedState&                   sharedState,
                        NumaReplicatedAccessToken      token) :
     // Unpack the SharedState struct into member variables
     sharedHistory(sharedState.sharedHistories.at(token.get_numa_index())),
-    continuationHistory(sharedHistory.continuationHistory()),
+    continuationHistory(sharedHistory.continuation_block(numaThreadId).table),
+    continuationCorrectionHistory(sharedHistory.continuation_block(numaThreadId).corrections),
     threads(sharedState.threads),
     tt(sharedState.tt),
     network(sharedState.network),
@@ -337,7 +341,7 @@ Search::Worker::Worker(SharedState&                   sharedState,
 
 void Search::Worker::ensure_network_replicated() {
     // Access once to force lazy initialization, avoiding initialization during search
-    localNetwork = &network[numaAccessToken];
+    localNetwork = &network.nearest(numaAccessToken, true);
 }
 
 void Search::Worker::start_searching() {
@@ -479,6 +483,9 @@ bool Search::Worker::iterative_deepening() {
            && !(limits.depth && mainThread && rootDepth >= limits.depth))
     {
         rootDepth++;
+
+        // The OS may have moved a thread that is not bound to another node
+        localNetwork = &network.nearest(numaAccessToken, false);
 
         // Do not tune these values. They are not intended for playing strength.
         int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
@@ -627,18 +634,32 @@ bool Search::Worker::iterative_deepening() {
             double reduction =
               (1.468 + mainThread->previousTimeReduction) / (2.284 * timeReduction);
 
-            // Age out and update PV variability metric
+            std::unordered_map<Move, int, Move::MoveHash> votes;
+            int                                           voters = 0, agree = 0;
+
+            // Age out and update PV variability metric. How many threads hold the same move now?
             totBestMoveChanges /= 2;
             for (auto&& th : threads)
             {
                 totBestMoveChanges += th->worker->bestMoveChanges;
                 th->worker->bestMoveChanges = 0;
+
+                if (const Move move = th->worker->bestMoveNow)
+                {
+                    ++voters;
+                    agree = std::max(agree, ++votes[move]);
+                }
             }
 
-            double bestMoveInstability = 1.077 + 2.229 * totBestMoveChanges / threads.size();
+            double bestMoveInstability =
+              1.077 + (voters > 1 ? 1.8 : 2.229) * totBestMoveChanges / threads.size();
 
             double highBestMoveEffort = std::clamp(
               interpolate(i64(nodesEffort), i64(75800), i64(104510), 0.969, 0.714), 0.693, 0.838);
+
+            // With several threads their agreement takes the place of the share of the nodes
+            if (voters > 1)
+                highBestMoveEffort = 0.78 + 0.7 * (voters - agree) / voters;
 
             double totalTime = mainThread->tm.optimum() * fallingEval * reduction
                              * bestMoveInstability * highBestMoveEffort;
@@ -825,24 +846,27 @@ void Search::Worker::clear() {
     captureHistory.fill(-731);
 
     // Each thread clears its part of the dynamically-sized shared histories.
-    // The constant-size continuation history is initialized by thread 0 of each NUMA node.
+    // The first threads of each NUMA node initialize a block of continuation histories each.
     sharedHistory.correctionHistory.clear_range(-5, numaThreadIdx, numaTotal);
     sharedHistory.pawnHistory.clear_range(-1292, numaThreadIdx, numaTotal);
 
-    if (numaThreadIdx == 0)
+    if (numaThreadIdx < sharedHistory.continuationHistoryParts)
+    {
         for (bool inCheck : {false, true})
             for (StatsType c : {NoCaptures, Captures})
                 for (auto& to : continuationHistory[inCheck][c])
                     for (auto& h : to)
                         h.fill(-553);
 
+        for (auto& to : continuationCorrectionHistory)
+            for (auto& h : to)
+                h.fill(5);
+    }
+
     ttMoveHistory = -40;
 
-    for (auto& to : continuationCorrectionHistory)
-        for (auto& h : to)
-            h.fill(5);
-
     refreshTable.clear(network[numaAccessToken]);
+    accumulatorStack.clear();
 }
 
 
@@ -1283,9 +1307,9 @@ moves_loop:  // When in check, search starts here
             (ss + 1)->pv = nullptr;
 
         extension              = 0;
-        const bool  capture    = pos.capture_stage(move);
-        const bool  givesCheck = pos.gives_check(move);
         const Piece movedPiece = pos.moved_piece(move);
+        const bool  givesCheck = pos.gives_check(move);
+        const bool  capture    = pos.capture_stage(move);
 
         // Calculate new depth for this move
         newDepth = depth - 1;
@@ -1449,6 +1473,13 @@ moves_loop:  // When in check, search starts here
 
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
+#if defined(USE_NEON)
+        // The hash entry of the next move is fetched while this one is searched. That helps cores
+        // of their own, and costs a little where two threads share one.
+        if (const Move next = mp.peek())
+            prefetch_entry(pos, next);
+#endif
+
         // Step 17. Make the move
         do_move(pos, move, givesCheck, capture, *ss);
 
@@ -1470,8 +1501,8 @@ moves_loop:  // When in check, search starts here
             r -= moveCount * 70;
             r -= divide<25622>(std::abs(correctionValue));
 
-            // Many of the conditions below hold about every second time, and a jump that cannot be
-            // foretold takes longer than what it leaves out. So they are factors.
+            // Many of the conditions below hold about every second time, and an unpredictable
+            // branch takes longer than what it leaves out. So they are factors.
 
             // Increase reduction for cut nodes
             r += cutNode * (4267 + 1031 * !ttData.move);
@@ -1602,11 +1633,15 @@ moves_loop:  // When in check, search starts here
                 assert((ss + 1)->pv);
                 rm.update_pv(value, alpha, beta, selDepth, *(ss + 1)->pv);
 
-                // We record how often the best move has been changed in each iteration.
+                // We record the best move, and how often it has been changed in each iteration.
                 // This information is used for time management. In MultiPV mode,
                 // we must take care to only do this for the first PV line.
-                if (moveCount > 1 && !pvIdx)
-                    ++bestMoveChanges;
+                if (!pvIdx)
+                {
+                    bestMoveNow = move;
+                    if (moveCount > 1)
+                        ++bestMoveChanges;
+                }
             }
             else
                 // All other moves but the PV are set to the lowest value: this
@@ -1698,14 +1733,25 @@ moves_loop:  // When in check, search starts here
         // multipliers larger than 900
         const int scaledBonus = std::min(148 * depth - 83, 1217) * bonusScale;
 
-        update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq,
-                                      divide<16384>(scaledBonus * 286));
+        // Without a bonus only the entry with the constant of its own changes. The others stay as
+        // they are, and what is not written stays in the caches of the other threads.
+        if (!scaledBonus)
+        {
+            if ((ss - 2)->currentMove.is_ok())
+                (*(ss - 2)->continuationHistory)[pos.piece_on(prevSq)][prevSq] << 73;
+        }
+        else
+        {
+            update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq,
+                                          divide<16384>(scaledBonus * 286));
 
-        mainHistory[~us][(ss - 1)->currentMove.raw()] << divide<32768>(scaledBonus * 212);
+            mainHistory[~us][(ss - 1)->currentMove.raw()] << divide<32768>(scaledBonus * 212);
 
-        if (type_of(pos.piece_on(prevSq)) != PAWN && (ss - 1)->currentMove.type_of() != PROMOTION)
-            sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq]
-              << divide<8192>(scaledBonus * 329);
+            if (type_of(pos.piece_on(prevSq)) != PAWN
+                && (ss - 1)->currentMove.type_of() != PROMOTION)
+                sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq]
+                  << divide<8192>(scaledBonus * 329);
+        }
     }
 
     // Bonus for the prior capture that caused the fail low
@@ -2314,9 +2360,14 @@ void syzygy_extend_pv(const OptionsMap&         options,
             pos.undo_move(m);
         }
 
-        // Mate found
+        // Mate found, or a stalemate: the search can get there with drawing moves only,
+        // when a repetition takes the winning move from the other side
         if (legalMoves.empty())
+        {
+            if (!pos.checkers())
+                v = VALUE_DRAW;
             break;
+        }
 
         // Sort moves according to their above assigned rank.
         // This will break ties for moves with equal DTZ in rank_root_moves.

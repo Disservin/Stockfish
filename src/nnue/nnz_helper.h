@@ -180,25 +180,32 @@ struct NNZInfo {
             out = info.bitset + perspective * Dimensions / 64;
         }
 
-        #if (defined(USE_SSSE3) || defined(USE_LSX) || defined(USE_LASX) || (USE_NEON >= 8))
+        #if (USE_NEON >= 8)
+        // Eight vectors at a time: a chunk is zero if the largest of its bytes is
+        void record8(const SIMD::vec_t (&neurons)[8]) {
+            alignas(16) static constexpr u8 Bits[16] = {1, 2, 4, 8, 16, 32, 64, 128,
+                                                        1, 2, 4, 8, 16, 32, 64, 128};
+
+            const auto larger_ones = [&](int i) {
+                return vpmaxq_u8(vreinterpretq_u8_s16(neurons[i]),
+                                 vreinterpretq_u8_s16(neurons[i + 1]));
+            };
+            const auto bits_of = [&](int i) {
+                const uint8x16_t largest = vpmaxq_u8(larger_ones(i), larger_ones(i + 2));
+                return vandq_u8(vtstq_u8(largest, largest), vld1q_u8(Bits));
+            };
+
+            uint8x16_t bits = vpaddq_u8(bits_of(0), bits_of(4));
+            bits            = vpaddq_u8(bits, bits);
+            bits            = vpaddq_u8(bits, bits);
+            vst1q_lane_u32(reinterpret_cast<u32*>(out), vreinterpretq_u32_u8(bits), 0);
+            out += 4;
+        }
+        #elif (defined(USE_SSSE3) || defined(USE_LSX) || defined(USE_LASX))
         void record2(SIMD::vec_t neurons1, SIMD::vec_t neurons2) {
             using namespace SIMD;
 
-            #ifdef USE_NEON
-            alignas(16) static constexpr u16 Mask8[8] = {1, 16, 2, 32, 4, 64, 8, 128};
-
-            uint32x4_t n1 = vreinterpretq_u32_s16(neurons1);
-            uint32x4_t n2 = vreinterpretq_u32_s16(neurons2);
-
-            const uint32x4_t t1 = vtstq_u32(n1, n1);
-            const uint32x4_t t2 = vtstq_u32(n2, n2);
-
-            const uint16x8_t packed =
-              vtrn1q_u16(vreinterpretq_u16_u32(t1), vreinterpretq_u16_u32(t2));
-            const uint16x8_t bits = vandq_u16(packed, vld1q_u16(Mask8));
-
-            *out++ = vaddvq_u16(bits);
-            #elif defined(__wasm__)
+            #if defined(__wasm__)
             __m128i packed = _mm_packus_epi32(neurons1, neurons2);
             packed         = _mm_packs_epi16(packed, packed);
             *out++         = ~_mm_movemask_epi8(_mm_cmpeq_epi8(packed, _mm_setzero_si128()));

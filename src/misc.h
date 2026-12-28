@@ -223,6 +223,12 @@ class ValueList {
         values_[size_] = value;
         size_ += value < max;
     }
+    // pushes back value if asked to, without a branch
+    void push_back_if(const T& value, bool wanted) {
+        assert(size_ < MaxSize);
+        values_[size_] = value;
+        size_ += wanted;
+    }
     const T* begin() const { return values_; }
     const T* end() const { return values_ + size_; }
     const T& operator[](int index) const { return values_[index]; }

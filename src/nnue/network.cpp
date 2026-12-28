@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <optional>
 #include <string>
 #include <vector>
@@ -29,7 +30,6 @@
 #define INCBIN_SILENCE_BITCODE_WARNING
 #include "../incbin/incbin.h"
 
-#include "../bitboard.h"
 #include "../evaluate.h"
 #include "../misc.h"
 #include "../position.h"
@@ -123,18 +123,15 @@ Value Network::evaluate(const Position&    pos,
                         AccumulatorStack&  accumulatorStack,
                         AccumulatorCaches& cache) const {
 
-    constexpr u64 alignment = CacheLineSize;
+    auto& [features, nnzInfo] = accumulatorStack.transformed;
 
-    alignas(alignment) TransformedFeatureType transformedFeatures[FeatureTransformer::BufferSize];
-
-    ASSERT_ALIGNED(transformedFeatures, alignment);
-
-    NNZInfo<L1> nnzInfo;
+    static_assert(sizeof(features) == FeatureTransformer::BufferSize);
+    new (&nnzInfo) NNZInfo<L1>;
 
     const int bucket = layer_stack(pos);
 
-    featureTransformer.transform(pos, accumulatorStack, cache, transformedFeatures, nnzInfo);
-    const auto positional = network[bucket].propagate(transformedFeatures, nnzInfo);
+    featureTransformer.transform(pos, accumulatorStack, cache, features, nnzInfo);
+    const auto positional = network[bucket].propagate(features, nnzInfo);
     return static_cast<Value>(positional);
 }
 
@@ -264,6 +261,13 @@ usize Network::get_content_hash() const {
         hash_combine(h, f);
     for (usize i = 0; i < storedLayerStacks; ++i)
         hash_combine(h, network[i]);
+    return h;
+}
+
+usize Network::get_layout_hash() {
+    usize h = FeatureTransformer::get_layout_hash();
+    hash_combine(h, NetworkArchitecture::get_layout_hash());
+    hash_combine(h, sizeof(Network));
     return h;
 }
 

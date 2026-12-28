@@ -46,6 +46,7 @@
 
 #endif
 
+#include "../memory.h"
 #include "../types.h"
 #include "nnue_common.h"
 
@@ -58,7 +59,7 @@ namespace Stockfish::Eval::NNUE::SIMD {
 // On x86 with SSSE3 or better, two int8 weight rows can be widened and summed
 // into int16 lanes with one unpack + one maddubs (against a vector of ones)
 // instead of one sign-extension per row. See apply_feature_pair() in
-// nnue_accumulator.cpp and FeatureTransformer::permute_weights().
+// nnue_accumulator.cpp and FeatureTransformer::arrange_weights().
 // Not used on wasm: emscripten emulates maddubs with several instructions.
 #if defined(USE_SSSE3) && !defined(__wasm__)
     #define USE_PAIRED_WIDENING_ADD
@@ -428,6 +429,26 @@ static_assert(MaxChunkSize == sizeof(vec_t), "MaxChunkSize must equal one vector
 dotprod_m128_add_dpbusd_epi32(int32x4_t& acc, int8x16_t a, int8x16_t b) {
 
     acc = vdotq_s32(acc, a, b);
+}
+
+// Loads four bytes for a dot product with an element. Spreading them over the vector would keep one
+// of the vector units busy as well, on most cores of ARM. Clang does it all the same if it knows
+// what is loaded, and GCC inserts them into a vector of zeros.
+[[maybe_unused]] static int8x16_t dotprod_m128_load_32(const u8* bytes) {
+
+    #ifdef __GNUC__
+    int8x16_t in;
+    asm("ldr %s0, %1" : "=w"(in) : "m"(*reinterpret_cast<const u8(*)[4]>(bytes)));
+    return in;
+    #else
+    return vreinterpretq_s8_u32(vdupq_n_u32(load_as<u32>(bytes)));
+    #endif
+}
+
+[[maybe_unused]] static void
+dotprod_m128_add_element_epi32(int32x4_t& acc, int8x16_t a, int8x16_t b) {
+
+    acc = vdotq_laneq_s32(acc, b, a, 0);
 }
 #endif
 

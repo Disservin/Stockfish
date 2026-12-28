@@ -145,7 +145,7 @@ void K32H3::list_changed_rows(Color             perspective,
                               RowLists&         lists,
                               bool              takeBack) {
     const auto row = [&](Square s, Piece pc) {
-        return RowLists::row(weights, make_index(perspective, s, pc, ksq));
+        return RowLists::fetched_row(weights, make_index(perspective, s, pc, ksq));
     };
 
     if (takeBack)

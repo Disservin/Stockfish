@@ -47,6 +47,17 @@ inline Bitboard byteswap_bb(Bitboard b) {
 #endif
 }
 
+// The ranks in reverse order, on ARM the files too. There Clang would compute two lines at
+// once in vector registers, but the way to these and back takes longer than all the rest.
+inline Bitboard reverse_bb(Bitboard b) {
+#if defined(__aarch64__) && defined(__GNUC__)
+    asm("rbit %0, %1" : "=r"(b) : "r"(b));
+    return b;
+#else
+    return byteswap_bb(b);
+#endif
+}
+
 // Sliding attacks by hyperbola quintessence,
 // see https://www.chessprogramming.org/Hyperbola_Quintessence
 struct alignas(32) DualMagic {
@@ -119,10 +130,10 @@ sf_always_inline std::pair<Bitboard, Bitboard> both_attacks_bb(Square s, Bitboar
     return {Bitboard(wasm_i64x2_extract_lane(diags, 0) | wasm_i64x2_extract_lane(diags, 1)),
             Bitboard(wasm_i64x2_extract_lane(file, 0)) | rankAttacks};
 #else
-    const Bitboard rr        = byteswap_bb(m.square);
+    const Bitboard rr        = reverse_bb(m.square);
     const auto     hyperbola = [&](Bitboard mask) {
         const Bitboard o = occupied & mask;
-        return ((o - m.square) ^ byteswap_bb(byteswap_bb(o) - rr)) & mask;
+        return ((o - m.square) ^ reverse_bb(reverse_bb(o) - rr)) & mask;
     };
 
     return {hyperbola(m.maskDiag) | hyperbola(m.maskAntidiag), hyperbola(m.maskFile) | rankAttacks};
@@ -134,7 +145,6 @@ using SquarePairBB = std::array<SquareBB, SQUARE_NB>;
 
 extern const SquarePairBB LineBB;
 extern const SquarePairBB BetweenBB;
-extern const SquarePairBB inverse_RayPassBB;
 
 // horizontal/vertical/diagonal line passing through s1 and s2
 inline Bitboard line_bb(Square s1, Square s2) {
@@ -149,12 +159,6 @@ inline Bitboard between_bb(Square s1, Square s2) {
     return BetweenBB[s1][s2];
 }
 
-// ray going from s1 to s2 and past, excluding s1
-inline Bitboard ray_pass_bb(Square s1, Square s2) {
-    assert(is_ok(s1) && is_ok(s2));
-    return inverse_RayPassBB[s2][s1];
-}
-
 // diagonal / antidiagonal passing through s, excluding s
 inline Bitboard diag_mask_bb(Square s) {
     assert(is_ok(s));
@@ -164,6 +168,21 @@ inline Bitboard diag_mask_bb(Square s) {
 inline Bitboard antidiag_mask_bb(Square s) {
     assert(is_ok(s));
     return DualMagics[s].maskAntidiag;
+}
+
+// The rank, file or diagonal through s on which "to" lies, excluding s, for squares on
+// one line only. Made from what the attacks of s need too, instead of from one more table.
+inline Bitboard line_through_bb(Square s, Square to) {
+    assert(is_ok(s) && is_ok(to) && s != to);
+    const DualMagic& m    = DualMagics[s];
+    Bitboard         line = rank_bb(s) ^ s;
+    if (m.maskFile & to)
+        line = m.maskFile;
+    if (m.maskDiag & to)
+        line = m.maskDiag;
+    if (m.maskAntidiag & to)
+        line = m.maskAntidiag;
+    return line;
 }
 
 // Returns the bitboard of target square for the given step

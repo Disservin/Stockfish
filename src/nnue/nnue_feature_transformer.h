@@ -26,6 +26,7 @@
 #include <cstring>
 #include <iosfwd>
 #include <iterator>
+#include <numeric>
 #include <vector>
 
 #include "../position.h"
@@ -135,25 +136,25 @@ class FeatureTransformer {
              ^ (OutputDimensions * 2);
     }
 
-    void permute_weights() {
-        permute<16, PackusEpi16Order>(biases);
+    template<usize N>
+    static void arrange_biases(std::array<BiasType, N>& values) {
+        permute<16, PackusEpi16Order>(values);
+    }
 
-        // With USE_PAIRED_WIDENING_ADD the unpack step is the inverse of the packus
-        // step, so we don't need to permute the weights at all. But maddubs wants unsigned
-        // weights: store them with an offset of 128.
-        // With USE_EVEN_ODD_WIDENING the even bytes of a vector of weights are added to the first
-        // of two vectors that are packed later on, the odd bytes to the second.
+    // With USE_PAIRED_WIDENING_ADD the unpack step is the inverse of the packus
+    // step, so we don't need to permute the weights at all. But maddubs wants unsigned
+    // weights: store them with an offset of 128.
+    // With USE_EVEN_ODD_WIDENING the even bytes of a vector of weights are added to the first
+    // of two vectors that are packed later on, the odd bytes to the second.
+    template<typename T, usize N>
+    static void arrange_weights(std::array<T, N>& values) {
 #if defined(USE_EVEN_ODD_WIDENING)
-        permute<1, EvenOddOrder>(weights);
-        permute<1, EvenOddOrder>(threatAndPpWeights);
+        permute<1, EvenOddOrder>(values);
 #elif !defined(USE_PAIRED_WIDENING_ADD)
-        permute<8, PackusEpi16Order>(weights);
-        permute<8, PackusEpi16Order>(threatAndPpWeights);
+        permute<8, PackusEpi16Order>(values);
 #else
-        for (auto& weight : weights)
-            weight = WeightType(weight ^ -128);
-        for (auto& weight : threatAndPpWeights)
-            weight = ThreatWeightType(weight ^ -128);
+        for (auto& value : values)
+            value = T(value ^ -128);
 #endif
     }
 
@@ -189,9 +190,32 @@ class FeatureTransformer {
 
         read_little_endian(stream, weights.data(), weights.size());
 
-        permute_weights();
+        arrange_biases(biases);
+        arrange_weights(weights);
+        arrange_weights(threatAndPpWeights);
 
         return !stream.fail();
+    }
+
+    // Tells how the parameters lie in memory: what becomes of a few known values when they are
+    // loaded, and the order of the rows
+    static usize get_layout_hash() {
+        std::array<BiasType, 64>    someBiases{};
+        std::array<WeightType, 128> someWeights{};
+        std::iota(someBiases.begin(), someBiases.end(), BiasType(0));
+        std::iota(someWeights.begin(), someWeights.end(), WeightType(0));
+        arrange_biases(someBiases);
+        arrange_weights(someWeights);
+
+        usize h = get_raw_data_hash(someBiases);
+        hash_combine(h, get_raw_data_hash(someWeights));
+
+        for (const auto& features :
+             {ThreatFeatureSet::features_of_rows(), PairFeatureSet::features_of_rows()})
+            hash_combine(h, hash_bytes(reinterpret_cast<const char*>(features.data()),
+                                       features.size() * sizeof(features[0])));
+
+        return h;
     }
 
     usize get_content_hash() const {
@@ -233,6 +257,13 @@ class FeatureTransformer {
         constexpr IndexType OutputChunkSize = MaxChunkSize;
         static_assert((HalfDimensions / 2) % OutputChunkSize == 0);
         constexpr IndexType NumOutputChunks = HalfDimensions / 2 / OutputChunkSize;
+
+    #if (USE_NEON >= 8)
+        constexpr IndexType Step = 8;  // vectors of outputs that are made at a time
+    #else
+        constexpr IndexType Step = 2;
+    #endif
+        static_assert(NumOutputChunks % Step == 0);
 
         [[maybe_unused]] const vec_t   Zero  = vec_zero();
         [[maybe_unused]] const vec_t   FtMax = vec_set_16(FtMaxVal);
@@ -287,8 +318,8 @@ class FeatureTransformer {
                 // of them, which they multiply and add again for every vector
                 asm("" : "+r"(in0), "+r"(in1), "+r"(out));
     #endif
-                vec_t packed[2];
-                UNROLLED_FOR (IndexType k = 0; k < 2; ++k)
+                vec_t packed[Step];
+                UNROLLED_FOR (IndexType k = 0; k < Step; ++k)
                 {
                     static_assert(FtMaxVal == 255);
 
@@ -338,10 +369,14 @@ class FeatureTransformer {
                     packed[k] = out[k] = result;
                 }
 
+    #if (USE_NEON >= 8)
+                cursor.record8(packed);
+    #else
                 cursor.record2(packed[0], packed[1]);
-                in0 += 4;
-                in1 += 4;
-                out += 2;
+    #endif
+                in0 += 2 * Step;
+                in1 += 2 * Step;
+                out += Step;
             } while (out < end);
         }
 
@@ -425,7 +460,7 @@ class FeatureTransformer {
 
     // Rows of threats and pawn pairs are concatenated into one array to allow for a single index
     // to address either. The first row of a pawn pair is at index ThreatFeatureSet::Dimensions.
-    // Blocks of four rows are aligned for RowLists::turn().
+    // Blocks of four rows are aligned for RowLists::list_turned().
     static_assert(PairFeatureSet::IndexBase == ThreatFeatureSet::Dimensions);
     static_assert(ThreatFeatureSet::Dimensions % 4 == 0);
 

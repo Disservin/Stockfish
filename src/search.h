@@ -312,12 +312,12 @@ class Worker {
     ButterflyHistory mainHistory;
     LowPlyHistory    lowPlyHistory;
 
-    CapturePieceToHistory         captureHistory;
-    ContinuationCorrectionHistory continuationCorrectionHistory;
+    CapturePieceToHistory captureHistory;
 
     alignas(64) TTMoveHistory ttMoveHistory;
     SharedHistories& sharedHistory;
     ContinuationHistory (&continuationHistory)[2][2];
+    ContinuationCorrectionHistory& continuationCorrectionHistory;
 
    private:
     bool iterative_deepening();
@@ -366,8 +366,11 @@ class Worker {
     int                selDepth, nmpMinPly;
     Depth              rootDepth;
     bool               seekMate = false;
-    usize              pvIdx, pvLast;
 
+    // First root move as it stands, also in the middle of an iteration: the clock counts the threads
+    RelaxedAtomic<Move> bestMoveNow;
+
+    usize              pvIdx, pvLast;
     RelaxedAtomic<u64> tbHits, bestMoveChanges;
 
     LimitsType limits;
@@ -380,7 +383,7 @@ class Worker {
 
     const OptionsMap& options;
 
-    // The replica of this thread's NUMA node, so that evaluate() needs no lookup
+    // The replica nearest to this thread, so that evaluate() needs no lookup
     const Eval::NNUE::Network* localNetwork;
 
     // Used by NNUE

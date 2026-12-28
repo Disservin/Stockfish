@@ -599,8 +599,8 @@ class SharedMemory {
 
             if (creator)
             {
+                // Failed to get it from a peer (no peers, or only dead peers), so create
 #if defined(MFD_CLOEXEC)
-                    // Failed to get it from a peer (no peers, or only dead peers), so create
     #ifdef HAS_HUGE_TMPFS
                 // From Linux 6.1 on there is MADV_COLLAPSE, and no need for a child process
                 if (madvise(nullptr, 0, MADV_COLLAPSE) != 0)

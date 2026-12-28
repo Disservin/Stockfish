@@ -237,7 +237,7 @@ class Position {
 
     StateInfo* st;
     int        gamePly;
-    u16        stateIdx;
+    u32        stateIdx;
     Color      sideToMove;
     bool       chess960;
     u8         pieceCount[PIECE_NB];
@@ -469,8 +469,12 @@ inline bool Position::gives_check(Move m) const {
     assert(m.is_ok());
     assert(color_of(moved_piece(m)) == sideToMove);
 
+    // An int, looked up ahead of the tests: a register for the piece is short in search(), and
+    // compilers write the byte to the stack and read it back as a word, which has to wait.
+    const int pt = type_of(moved_piece(m));
+
     if (m.type_of() == NORMAL && !(blockers_for_king(~sideToMove) & m.from_sq()))
-        return check_squares(type_of(moved_piece(m))) & m.to_sq();
+        return check_squares(PieceType(pt)) & m.to_sq();
 
     return gives_special_check(m);
 }

@@ -169,6 +169,9 @@ void Engine::search_clear() {
     // TODO: does not work with multiple instances
     Tablebases::init(options["SyzygyPath"]);  // Free mapped files
 
+    // Threads that are not bound may run on other nodes than before
+    threads.ensure_network_replicated();
+
     if (!dirty)
         return;
 
@@ -299,8 +302,10 @@ LazyNumaReplicatedSystemWide<NN::Network> Engine::load_default_network() {
     {
         usize id = hash_string(EvalFileDefaultName);
 
-        // Another version at the same path may store the network differently.
+        // Another build at the same path may store the network differently, and its version can
+        // have the same name.
         hash_combine(id, hash_string(engine_version_info()));
+        hash_combine(id, NN::Network::get_layout_hash());
 
 #if defined(ARCH)
         // A universal binary holds several architectures, which store the network differently.

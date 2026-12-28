@@ -171,14 +171,53 @@ struct RowLists {
     }
 #endif
 
-    // Changes the rows of threats and pawn pairs over to those of the other perspective: another
-    // one of the same block of four. Four at a time, what is done behind the end does no harm.
-    void turn(bool sameHalf) {
-        const std::uintptr_t change = (sameHalf ? 1 : 3) * RowSize;
+    // An update walks all of its rows side by side, and what it waits for are their first lines
+    static void fetch([[maybe_unused]] const i8* row) {
+#if defined(USE_AVX2)
+        prefetch(row);
+        prefetch(row + CacheLineSize);
+#endif
+    }
 
-        for (const i8** r = removed; r < added; r += 4)
+    // So these are fetched as soon as a row is known. With AVX-512 this is done right before the
+    // update. ARM is faster with less: the changed threats and pawn pairs, into the second level.
+    // So are x86 CPUs without AVX2: a prefetch of a line that is there already takes Ivy Bridge
+    // 43 cycles.
+    template<bool Changed = false>
+    static const i8* fetched_row(const i8* weights, usize index) {
+        const i8* r = row(weights, index);
+#if defined(USE_AVX2) && !defined(USE_AVX512)
+        fetch(r);
+#else
+        if constexpr (Changed)
+            prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(r);
+#endif
+        return r;
+    }
+
+    // Lists the rows of threats and pawn pairs that the other side has listed outside of [begin, end),
+    // as this one sees them: each is another one of the same block of four. Four at a time, from the
+    // inside outwards, where what is written beyond the ends does no harm.
+    void list_turned(const RowLists&  other,
+                     const i8* const* begin,
+                     const i8* const* end,
+                     bool             sameHalf) {
+        const std::uintptr_t change = (sameHalf ? 1 : 3) * RowSize;
+        const auto           turn   = [&](const i8** to, const i8* const* from) {
             UNROLLED_FOR (int i = 0; i < 4; ++i)
-                r[i] = reinterpret_cast<const i8*>(reinterpret_cast<std::uintptr_t>(r[i]) ^ change);
+                to[i] =
+                  reinterpret_cast<const i8*>(reinterpret_cast<std::uintptr_t>(from[i]) ^ change);
+        };
+
+        const i8** const first = removed;
+        const i8** const last  = added;
+        removed -= begin - other.removed;
+        added += other.added - end;
+
+        for (int k = 0; first - k > removed; k += 4)
+            turn(first - k - 4, begin - k - 4);
+        for (int k = 0; last + k < added; k += 4)
+            turn(last + k, end + k);
     }
 };
 
