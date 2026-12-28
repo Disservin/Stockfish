@@ -109,14 +109,14 @@ IndexType K32H3::make_index(Color perspective, Square s, Piece pc, Square ksq) {
 }
 
 #ifdef USE_AVX512ICL
-// All changed indices of one or both perspectives, from one vector: no branches on the kind of the
-// move. The lists are read back as vectors right away, and a vector cannot be loaded from single
-// indices that are still in the store queue.
-template<int N>
-sf_always_inline void append_changed_indices_vector(const u16* const (&offsets)[N],
-                                                    const DirtyPiece& diff,
-                                                    K32H3::IndexList* const (&removed)[N],
-                                                    K32H3::IndexList* const (&added)[N]) {
+
+// All changed rows from one vector: no branches on the kind of the move
+void K32H3::list_changed_rows(Color             perspective,
+                              Square            ksq,
+                              const DiffType&   diff,
+                              const WeightType* weights,
+                              RowLists&         lists,
+                              bool              takeBack) {
     static_assert(sizeof(DirtyPiece) == 7 && offsetof(DirtyPiece, from) == 1
                   && offsetof(DirtyPiece, to) == 2 && offsetof(DirtyPiece, remove_sq) == 3
                   && offsetof(DirtyPiece, add_sq) == 4 && offsetof(DirtyPiece, remove_pc) == 5
@@ -127,40 +127,13 @@ sf_always_inline void append_changed_indices_vector(const u16* const (&offsets)[
     const __m128i squares = _mm_shuffle_epi8(dirty, _mm_set_epi64x(-1, i64(0xFF04FF02FF03FF01)));
     const __m128i pieces  = _mm_shuffle_epi8(dirty, _mm_set_epi64x(-1, i64(0xFF06FF00FF05FF00)));
 
-    const u32 valid       = _mm_testn_epi16_mask(squares, _mm_set1_epi16(SQ_NONE));
-    const int removeCount = popcount(valid & 0x3);
-    const int addCount    = popcount(valid & 0xC);
+    const __m256i table =
+      _mm256_load_si256(reinterpret_cast<const __m256i*>(piece_offsets(perspective, ksq).data()));
+    const __m256i offsets = _mm256_permutexvar_epi16(_mm256_castsi128_si256(pieces), table);
+    const u32     valid   = _mm_testn_epi16_mask(squares, _mm_set1_epi16(SQ_NONE));
 
-    for (int i = 0; i < N; ++i)
-    {
-        const __m256i table   = _mm256_load_si256(reinterpret_cast<const __m256i*>(offsets[i]));
-        const __m256i offset  = _mm256_permutexvar_epi16(_mm256_castsi128_si256(pieces), table);
-        const __m128i indices = _mm_xor_si128(squares, _mm256_castsi256_si128(offset));
-
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(removed[i]->make_space(removeCount)), indices);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(added[i]->make_space(addCount)),
-                         _mm_maskz_compress_epi16(__mmask8(valid & 0xC), indices));
-    }
-}
-
-// Get a list of indices for recently changed features
-
-void K32H3::append_changed_indices(
-  Color perspective, Square ksq, const DiffType& diff, IndexList& removed, IndexList& added) {
-    append_changed_indices_vector<1>({piece_offsets(perspective, ksq).data()}, diff, {&removed},
-                                     {&added});
-}
-
-void K32H3::append_changed_indices_both(Square          white_ksq,
-                                        Square          black_ksq,
-                                        const DiffType& diff,
-                                        IndexList&      white_removed,
-                                        IndexList&      white_added,
-                                        IndexList&      black_removed,
-                                        IndexList&      black_added) {
-    append_changed_indices_vector<2>(
-      {piece_offsets(WHITE, white_ksq).data(), piece_offsets(BLACK, black_ksq).data()}, diff,
-      {&white_removed, &black_removed}, {&white_added, &black_added});
+    lists.list(weights, _mm_xor_si128(squares, _mm256_castsi256_si128(offsets)),
+               valid & (takeBack ? 0xC : 0x3), valid & (takeBack ? 0x3 : 0xC));
 }
 
 #else

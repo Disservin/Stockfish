@@ -325,6 +325,7 @@ class Worker {
 
     void
     do_move(Position& pos, const Move move, const bool givesCheck, const bool capture, Stack& ss);
+    void prefetch_entry(const Position& pos, const Move move) const;
     void do_null_move(Position& pos, Stack* const ss);
     void undo_move(Position& pos, const Move move);
     void undo_null_move(Position& pos);

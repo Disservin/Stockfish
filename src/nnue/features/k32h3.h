@@ -127,18 +127,6 @@ class K32H3 {
     // on some square
     static IndexType make_index(Color perspective, Square s, Piece pc, Square ksq);
 
-#ifdef USE_AVX512ICL
-    // Get a list of indices for recently changed features
-    static void append_changed_indices(
-      Color perspective, Square ksq, const DiffType& diff, IndexList& removed, IndexList& added);
-    static void append_changed_indices_both(Square          white_ksq,
-                                            Square          black_ksq,
-                                            const DiffType& diff,
-                                            IndexList&      white_removed,
-                                            IndexList&      white_added,
-                                            IndexList&      black_removed,
-                                            IndexList&      black_added);
-#else
     // As in FullThreats
     static void list_changed_rows(Color             perspective,
                                   Square            ksq,
@@ -146,7 +134,6 @@ class K32H3 {
                                   const WeightType* weights,
                                   RowLists&         lists,
                                   bool              takeBack);
-#endif
 
     // Returns whether the change stored in this DirtyPiece means that a full
     // accumulator refresh is required

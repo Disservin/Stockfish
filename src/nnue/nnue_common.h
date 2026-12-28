@@ -148,6 +148,38 @@ struct RowLists {
     const i8*  rows[2 * MaxRows + 8];
 
     static const i8* row(const i8* weights, usize index) { return weights + index * RowSize; }
+
+#if defined(USE_AVX512ICL)
+    // Lists the chosen ones of eight rows. Whole vectors are stored: what is written beyond the
+    // ends of the lists does no harm.
+    void list(const i8* weights, __m128i numbers, u32 remove, u32 add) {
+        static_assert(RowSize == 1 << 10);
+        const auto store = [&](const i8** at, __m128i chosen) {
+            _mm512_storeu_si512(
+              at, _mm512_add_epi64(_mm512_set1_epi64(i64(weights)),
+                                   _mm512_slli_epi64(_mm512_cvtepu16_epi64(chosen), 10)));
+        };
+
+        const int n = _mm_popcnt_u32(remove);
+        store(removed - 8,
+              _mm_maskz_expand_epi16(__mmask8(0xFF << (8 - n)),
+                                     _mm_maskz_compress_epi16(__mmask8(remove), numbers)));
+        removed -= n;
+
+        store(added, _mm_maskz_compress_epi16(__mmask8(add), numbers));
+        added += _mm_popcnt_u32(add);
+    }
+#endif
+
+    // Changes the rows of threats and pawn pairs over to those of the other perspective: another
+    // one of the same block of four. Four at a time, what is done behind the end does no harm.
+    void turn(bool sameHalf) {
+        const std::uintptr_t change = (sameHalf ? 1 : 3) * RowSize;
+
+        for (const i8** r = removed; r < added; r += 4)
+            UNROLLED_FOR (int i = 0; i < 4; ++i)
+                r[i] = reinterpret_cast<const i8*>(reinterpret_cast<std::uintptr_t>(r[i]) ^ change);
+    }
 };
 
 }  // namespace Stockfish::Eval::NNUE

@@ -714,7 +714,7 @@ dispatch:
     case GOOD_CAPTURE :
 good_capture:
         if (const Move move = select([&](Move m, int score) {
-                if (pos.see_ge(m, -score / 18))
+                if (pos.see_ge(m, divide<18>(-score)))
                     return true;
                 badCaptures[badCount++] = m;
                 return false;
