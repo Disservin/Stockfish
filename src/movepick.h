@@ -19,6 +19,8 @@
 #ifndef MOVEPICK_H_INCLUDED
 #define MOVEPICK_H_INCLUDED
 
+#include <array>
+
 #include "history.h"
 #include "misc.h"
 #include "movegen.h"
@@ -55,10 +57,20 @@ class MovePicker {
     void skip_quiet_moves();
 
    private:
+    template<GenType T>
+    void                       generate_and_score();
+    void                       generate_quiets();
+    void                       finish_quiets(int best);
+    std::array<const char*, 6> history_rows(Piece pc) const;
+    void                       prefetch_history_rows() const;
+    int                        largest_key_below(int key) const;
+    Move                       next_in_order();
     template<typename Pred>
     Move select(Pred);
-    template<GenType T>
-    ExtMove* generate_and_score();
+    Move best_quiet(int score);
+    void close_gaps();
+    template<bool>
+    Move next_rest();
 
     const Position&              pos;
     const ButterflyHistory*      mainHistory;
@@ -67,14 +79,26 @@ class MovePicker {
     const PieceToHistory**       continuationHistory;
     const SharedHistories*       sharedHistory;
     Move                         ttMove;
-    ExtMove *                    cur, *endCur, *endBadCaptures, *endBadMoves;
     Stages                       stage;
     Stages                       first_stage;
     int                          threshold;
-    Depth                        depth;
+    Depth                        depth = 0;
     int                          ply;
     bool                         skipQuiets = false;
-    ExtMove                      moves[MAX_MOVES];
+
+    // The list of moves is not sorted. Every move has a key, and the next one is looked for in
+    // blocks of this size, enough for one register of 512 bits.
+    static constexpr int KeyBlock = 16;
+
+    std::array<u64, MAX_MOVES / 64> out;  // one bit for every quiet move that is out in order
+
+    int  count;            // moves in the list
+    int  nextKey;          // of the best move that is not out yet
+    int  rest, restBegin;  // quiet moves with a score below the limit, the next and the first one
+    int  badCount = 0, badNext = 0;
+    int  keys[MAX_MOVES + KeyBlock];
+    Move moves[MAX_MOVES];
+    Move badCaptures[MAX_MOVES];
 };
 
 }  // namespace Stockfish

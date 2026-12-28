@@ -21,14 +21,13 @@
 #include <algorithm>  // IWYU pragma: keep
 #include <array>
 #include <cassert>
-#include <cstring>  // IWYU pragma: keep
 #include <limits>
-#include <utility>
 
-#if defined(USE_AVX2)
+#ifdef USE_AVX512ICL
     #include <immintrin.h>
 #endif
 
+#include "attacks.h"
 #include "bitboard.h"
 #include "misc.h"
 #include "position.h"
@@ -41,7 +40,10 @@ enum Stages : i8 {
 
     GOOD_CAPTURE,
     GOOD_QUIET,
-    BAD_MOVES,
+    GOOD_REST,
+    BAD_CAPTURE,
+    BAD_QUIET,
+    BAD_REST,
 
     QSEARCH,
 
@@ -52,6 +54,23 @@ enum Stages : i8 {
 
 namespace {
 
+// Weights of the order of quiet moves, used by both versions of the scoring below
+constexpr int LesserWeight = 20;  // times the piece: attacked by a lesser piece
+constexpr int CheckBonus   = 16384;
+
+constexpr int GoodQuietThreshold = -14000;
+constexpr int CaptureBonus       = 1 << 20;  // puts captures before all other evasions
+
+// The key of a move is KeyScale * score - number of the move in the list. The moves are given
+// out by descending keys, so by descending scores and in their old order if these are equal.
+constexpr int KeyShift = 8;
+constexpr int KeyScale = 1 << KeyShift;
+constexpr int NoKey    = std::numeric_limits<int>::min();
+constexpr int FirstKey = 1 << 30;  // above all others
+static_assert(KeyScale >= MAX_MOVES);
+
+constexpr int score_of(int key) { return (key + KeyScale - 1) >> KeyShift; }
+
 // Fold the move-ordering weights into the lookup tables at compile time.
 template<int Scale>
 constexpr auto ScaledPieceValue = [] {
@@ -61,347 +80,97 @@ constexpr auto ScaledPieceValue = [] {
     return values;
 }();
 
-#ifdef USE_AVX512
-// Sorts up to 16 moves.
-struct MoveSorter {
-    static constexpr int MAX_ELEMENTS = 16;
-
-    // Set the uninitialized move values to INT_MIN, so that they sort less than any other move
-    __m512i sortedValues = _mm512_set1_epi32(std::numeric_limits<int>::min());
-    __m512i sortedMoves  = _mm512_setzero_si512();
-
-    void insert(const ExtMove& m) {
-        const __m512i move  = _mm512_set1_epi32(m.raw());
-        const __m512i value = _mm512_set1_epi32(m.value);
-
-        assert(m.value > std::numeric_limits<int>::min());
-        const u16 below = _mm512_cmplt_epi32_mask(sortedValues, value);
-
-        // min picks the new score at the insertion point and the previous lane's score after it.
-        const __m512i predecessors = _mm512_alignr_epi32(sortedValues, value, 15);
-        sortedValues = _mm512_mask_min_epi32(sortedValues, below, value, predecessors);
-        sortedMoves  = _mm512_mask_expand_epi32(move, _kadd_mask16(below, -1), sortedMoves);
-    }
-
-    void write_sorted(ExtMove* moves, isize count) const {
-        static_assert(sizeof(ExtMove) == 8);
-        assert(count <= MAX_ELEMENTS);
-
-        // Because values and moves are stored separately, we need to reassemble the ExtMoves
-        auto write = [&](int offset, const __m512i indices) {
-            const isize storeCount = count - offset;
-
-            if (storeCount > 0)
-            {
-                const __m512i extMoves =
-                  _mm512_permutex2var_epi32(sortedMoves, indices, sortedValues);
-                _mm512_mask_storeu_epi64(moves + offset, (1 << storeCount) - 1, extMoves);
-            }
-        };
-
-        write(0, _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23));
-        write(8, _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
-    }
-};
-
-    #ifdef USE_AVX512ICL
-
-//           Original scored ExtMove array
-//                         |
-//               Load and deinterleave
-//                         |
-//          +--------------+--------------+
-//          |                             |
-//   Original moves                Original scores
-//          |                             |
-//          |                   Compare against limit
-//          |                             |
-//          |                 +-----------+-----------+
-//          |                 |                       |
-//          |           Selection mask           Encode keys
-//          |                 |                 64 * score - i
-//          |                 |                       |
-//          |           Expand indices          Compress keys
-//          |                 |                       |
-//          |           Six parallel            Bitonic sort
-//          |           compositions             and merges
-//          |                 |                       |
-//          |           Suffix indices          Prefix indices
-//          |                 |                       |
-//          |                 +-----------+-----------+
-//          |                             |
-//          |                    Final permutation
-//          |                             |
-//          +----------------+------------+
-//                           |
-//               Permute moves and scores
-//                           |
-//                  Reinterleave records
-//                           |
-//                 Original array updated
-
-template<int Length, int Step = Length / 2>
-sf_always_inline __m512i merge_quiet_keys(__m512i x) {
-    constexpr auto Shuffle = Step == 1 || Step == 4 ? _MM_PERM_CDAB : _MM_PERM_BADC;
-    constexpr u16  Maxima  = [] {
-        u16 mask = 0;
-        for (int i = 0; i < 16; ++i)
-            if (bool(i & Length) == bool(i & Step))
-                mask |= 1 << i;
-        return mask;
-    }();
-
-    const __m512i y =
-      Step < 4 ? _mm512_shuffle_epi32(x, Shuffle) : _mm512_shuffle_i32x4(x, x, Shuffle);
-    const __m512i result = _mm512_mask_max_epi32(_mm512_min_epi32(x, y), Maxima, x, y);
-
-    if constexpr (Step > 1)
-        return merge_quiet_keys<Length, Step / 2>(result);
-    else
-        return result;
-}
-
-void route_quiets(ExtMove* dst, int n, int limit) {
-    static_assert(sizeof(ExtMove) == 8);
-    // Warning: ensure ExtMove[0:15] is data and ExtMove[32:63] is value
-
-    assert(1 < n && n <= 64);
-
-    __m512i         scores[4]{}, moves[4]{};
-    alignas(64) int keys[64 + 16];
-    u64             selected = 0;
-    int             count    = 0;
-
-    const __m512i lanes = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(AllSquares));
-    const __m512i odd   = _mm512_slli_epi32(lanes, 1);
-    const __m512i even  = _mm512_add_epi32(odd, _mm512_set1_epi32(1));
-
-    for (int i = 0; i < n; i += 16)
-    {
-        const __m512i index = _mm512_add_epi32(lanes, _mm512_set1_epi32(i));
-        const u16     valid = _mm512_cmplt_epi32_mask(index, _mm512_set1_epi32(n));
-        const __m512i lo    = _mm512_maskz_loadu_epi64(u8(valid), dst + i);
-        const __m512i hi =
-          _mm512_maskz_loadu_epi64(u8(_kshiftri_mask16(valid, 8)), dst + std::min(i + 8, n));
-        moves[i / 16]      = _mm512_permutex2var_epi32(lo, odd, hi);
-        const __m512i v    = _mm512_permutex2var_epi32(lo, even, hi);
-        const u16     keep = _mm512_mask_cmpge_epi32_mask(valid, v, _mm512_set1_epi32(limit));
-        scores[i / 16]     = v;
-        selected |= u64(keep) << i;
-
-        // The maximum possible quiet move score is 624000 thus every key fits
-        // in the 32-bit range (64 * 624000 + 63 ~= 40M).
-        const __m512i key = _mm512_sub_epi32(_mm512_slli_epi32(v, 6), index);
-        _mm512_storeu_si512(keys + count, _mm512_maskz_compress_epi32(keep, key));
-        count += popcount(keep);
-    }
-    _mm512_storeu_si512(keys + count, _mm512_set1_epi32(std::numeric_limits<int>::min()));
-
-    // Suffix: Compute destinations of the moves that have a score below limit
-    __m512i source = _mm512_mask_expand_epi8(AllSquares, selected, AllSquares);
-    UNROLLED_FOR (int i = 0; i < 6; ++i)
-        source = _mm512_permutexvar_epi8(source, source);
-
-    const __m512i unused    = _mm512_set1_epi32(std::numeric_limits<int>::min());
-    const __m512i reverse   = _mm512_sub_epi32(_mm512_set1_epi32(15), lanes);
-    __m512i       sorted[4] = {unused, unused, unused, unused};
-
-    // Prefix: Sort the keys with a bitonic network
-    for (int i = 0; i < count; i += 16)
-    {
-        __m512i first =             //
-          merge_quiet_keys<16>(     //
-            merge_quiet_keys<8>(    //
-              merge_quiet_keys<4>(  //
-                merge_quiet_keys<2>(_mm512_load_si512(keys + i)))));
-
-        for (int j = i / 16; j > 0; --j)
-        {
-            const __m512i last = _mm512_permutexvar_epi32(reverse, first);
-            const __m512i prev = sorted[j - 1];
-            sorted[j]          = merge_quiet_keys<16>(_mm512_min_epi32(prev, last));
-            first              = merge_quiet_keys<16>(_mm512_max_epi32(prev, last));
-        }
-        sorted[0] = first;
-    }
-
-    // Combine the prefix and suffix
-    for (int i = 0; i < n; i += 16)
-    {
-        const __m512i suffix = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(source));
-        source               = _mm512_shuffle_i32x4(source, source, _MM_SHUFFLE(0, 3, 2, 1));
-        const __m512i prefix = sorted[i / 16];
-        const __m512i slots = _mm512_mask_sub_epi32(suffix, _mm512_cmpgt_epi32_mask(prefix, unused),
-                                                    _mm512_setzero_si512(), prefix);
-
-        const auto gather = [&](const __m512i* table) {
-            __m512i result = _mm512_permutex2var_epi32(table[0], slots, table[1]);
-            if (n > 32)
-            {
-                const __m512i high = _mm512_permutex2var_epi32(table[2], slots, table[3]);
-                result             = _mm512_mask_mov_epi32(
-                  result, _mm512_test_epi32_mask(slots, _mm512_set1_epi32(32)), high);
-            }
-            return result;
-        };
-
-        MoveSorter{gather(scores), gather(moves)}.write_sorted(dst + i, std::min(16, n - i));
-    }
-}
-
-    #endif  // USE_AVX512ICL
-
-#elif defined(__GNUC__) && (defined(USE_SSE2) || defined(USE_NEON))
-struct MoveSorter {
-    static constexpr int MAX_ELEMENTS = 32;
-
-    #ifdef USE_AVX2
-    typedef int Vec __attribute__((vector_size(32)));
-    #else
-    typedef int Vec __attribute__((vector_size(16)));
-    #endif
-    static constexpr int LANES = sizeof(Vec) / sizeof(int);
-
-    int     values[MAX_ELEMENTS];
-    ExtMove moves[MAX_ELEMENTS];
-
-    MoveSorter() {
-        for (int& v : values)
-            v = std::numeric_limits<int>::min();
-    }
-
-    template<int N>
-    void write_ranked(ExtMove* dst, int n) const {
-        constexpr int CHUNKS = N / LANES;
-        Vec           vals[CHUNKS], index[CHUNKS];
-
-        for (int k = 0; k < CHUNKS; ++k)
-        {
-            std::memcpy(&vals[k], values + k * LANES, sizeof(Vec));
-            for (int l = 0; l < LANES; ++l)
-                index[k][l] = k * LANES + l;
-        }
-
-        for (int i = 0; i < n; ++i)
-        {
-            const int v    = values[i];
-            int       rank = 0;
-
-            assert(v > std::numeric_limits<int>::min());
-    #ifdef USE_AVX2
-            // Count one sign bit per comparison, including earlier moves tied with v.
-            for (int k = 0; k < CHUNKS; ++k)
-            {
-                const Vec above = Vec(vals[k] > v + Vec(index[k] < i));
-                rank += popcount(_mm256_movemask_ps(reinterpret_cast<__m256>(above)));
-            }
-    #else
-            Vec above = {};
-            for (int k = 0; k < CHUNKS; ++k)
-                above -= Vec(vals[k] > v + Vec(index[k] < i));
-
-            for (int l = 0; l < LANES; ++l)
-                rank += above[l];
-    #endif
-
-            dst[rank] = moves[i];
-        }
-    }
-
-    void write_sorted(ExtMove* dst, isize count) {
-        assert(count <= MAX_ELEMENTS);
-
-        if (count < MAX_ELEMENTS)
-            values[count] = std::numeric_limits<int>::min();
-
-        if (count <= 8)
-            write_ranked<8>(dst, int(count));
-        else if (count <= 16)
-            write_ranked<16>(dst, int(count));
-        else
-            write_ranked<32>(dst, int(count));
-    }
-};
-#endif
-
-
-// Sort moves in descending order up to and including a given limit.
-// The order of moves smaller than the limit is left unspecified.
-void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
-
-    if (end - begin <= 1)
-        return;
-
-    // With two moves only the second can displace the first. Keep ties stable.
-    if (end - begin == 2)
-    {
-        if (begin[1].value >= limit && begin[0] < begin[1])
-            std::swap(begin[0], begin[1]);
-        return;
-    }
+using HistoryRow     = MultiArray<StatsEntry<i16, 30000, true>, SQUARE_NB>;
+using PawnHistoryRow = MultiArray<StatsEntry<i16, 8192, true>, SQUARE_NB>;
 
 #ifdef USE_AVX512ICL
-    if (limit != std::numeric_limits<int>::min() && end - begin <= 64)
-    {
-        route_quiets(begin, int(end - begin), limit);
-        return;
+// The sums 2 * pawnHistory + continuation histories, one row of 64 squares for each piece type,
+// in the order in which the unpack instructions leave them
+struct alignas(64) QuietSums {
+    int rows[PIECE_TYPE_NB * SQUARE_NB];
+
+    // Place of a square in its row
+    static constexpr auto Slots = [] {
+        std::array<u8, SQUARE_NB> slots{};
+        for (int s = 0; s < SQUARE_NB; ++s)
+            slots[s] = u8((s & 35) | ((s & 4) << 2) | ((s & 24) >> 1));
+        return slots;
+    }();
+
+    sf_always_inline void sum(PieceType pt, const std::array<const char*, 6>& row) {
+
+        const auto load = [&](int r, int i) { return _mm512_loadu_si512(row[r] + 64 * i); };
+
+        const __m512i twoOne = _mm512_set1_epi32(0x00010002);
+        const __m512i oneOne = _mm512_set1_epi16(1);
+
+        UNROLLED_FOR (int i = 0; i < 2; ++i)
+        {
+            const __m512i vp = load(0, i), v0 = load(1, i), v1 = load(2, i);
+            const __m512i v2 = load(3, i), v3 = load(4, i), v5 = load(5, i);
+
+            __m512i lo = _mm512_madd_epi16(_mm512_unpacklo_epi16(vp, v0), twoOne);
+            __m512i hi = _mm512_madd_epi16(_mm512_unpackhi_epi16(vp, v0), twoOne);
+            lo         = _mm512_dpwssd_epi32(lo, _mm512_unpacklo_epi16(v1, v2), oneOne);
+            hi         = _mm512_dpwssd_epi32(hi, _mm512_unpackhi_epi16(v1, v2), oneOne);
+            lo         = _mm512_dpwssd_epi32(lo, _mm512_unpacklo_epi16(v3, v5), oneOne);
+            hi         = _mm512_dpwssd_epi32(hi, _mm512_unpackhi_epi16(v3, v5), oneOne);
+
+            _mm512_store_si512(&rows[SQUARE_NB * pt + 32 * i], lo);
+            _mm512_store_si512(&rows[SQUARE_NB * pt + 32 * i + 16], hi);
+        }
     }
-#endif
+};
 
-    ExtMove *sortedEnd = begin, *p = begin;
+// Turns masks[0..7] round: byte s of the result has bit 7 - i if square s is in masks[i]
+sf_always_inline __m512i masks_by_square(__m512i masks) {
+    static constexpr auto ByRank = [] {
+        std::array<u8, 64> index{};
+        for (int i = 0; i < 64; ++i)
+            index[i] = u8(8 * (i % 8) + i / 8);
+        return index;
+    }();
 
-#ifdef USE_AVX512
-    MoveSorter sorter;
-    for (; p < end; ++p)
-        if (p->value >= limit)
-        {
-            if (sortedEnd - begin >= MoveSorter::MAX_ELEMENTS)  // sorter full
-                break;
-
-            sorter.insert(*p);
-            *p = *sortedEnd++;
-        }
-    sorter.write_sorted(begin, sortedEnd - begin);
-    // Use scalar implementation for any remaining elements
-#elif defined(__GNUC__) && (defined(USE_SSE2) || defined(USE_NEON))
-    MoveSorter sorter;
-    isize      count = 0;
-    // Captures and evasions all qualify, so there is no partition to maintain.
-    if (limit == std::numeric_limits<int>::min())
-    {
-        count = std::min<isize>(end - begin, MoveSorter::MAX_ELEMENTS);
-        for (isize i = 0; i < count; ++i)
-        {
-            sorter.values[i] = begin[i].value;
-            sorter.moves[i]  = begin[i];
-        }
-        p = begin + count;
-    }
-    else
-        for (; p < end && count < MoveSorter::MAX_ELEMENTS; ++p)
-        {
-            const bool keep = p->value >= limit;
-
-            sorter.values[count] = p->value;
-            sorter.moves[count]  = *p;
-
-            *p = p[(begin + count - p) & -isize(keep)];
-            count += keep;
-        }
-    sorter.write_sorted(begin, count);
-    sortedEnd = begin + count;
-#endif
-
-    for (; p < end; ++p)
-        if (p->value >= limit)
-        {
-            ExtMove tmp = *p, *q;
-            *p          = *sortedEnd;
-            for (q = sortedEnd++; q != begin && *(q - 1) < tmp; --q)
-                *q = *(q - 1);
-            *q = tmp;
-        }
+    const __m512i ranks = _mm512_permutexvar_epi8(_mm512_loadu_si512(ByRank.data()), masks);
+    return _mm512_gf2p8affine_epi64_epi8(_mm512_set1_epi64(0x8040201008040201), ranks, 0);
 }
+
+// A table with one entry per piece, the same for both colors
+template<typename F>
+constexpr auto by_piece(F f) {
+    std::array<int, PIECE_NB> table{};
+    for (int pc = 0; pc < PIECE_NB; ++pc)
+        table[pc] = f(pc & 7);
+    return table;
+}
+
+constexpr int mask_bit(int pt) { return 1 << (7 - pt); }
+
+alignas(64) constexpr auto RowStart = by_piece([](int pt) { return SQUARE_NB * pt; });
+template<int Weight>
+alignas(64) constexpr auto PieceWeight = by_piece([](int pt) {
+    return pt <= QUEEN ? Weight * PieceValue[pt] : 0;
+});
+alignas(64) constexpr auto CheckBit    = by_piece([](int pt) {
+    return pt >= PAWN && pt <= QUEEN ? mask_bit(pt) : 0;
+});
+alignas(64) constexpr auto LesserBits  = by_piece([](int pt) {
+    return pt == KNIGHT || pt == BISHOP ? mask_bit(PAWN)
+          : pt == ROOK                   ? mask_bit(PAWN) | mask_bit(KNIGHT) | mask_bit(BISHOP)
+          : pt == QUEEN ? mask_bit(PAWN) | mask_bit(KNIGHT) | mask_bit(BISHOP) | mask_bit(ROOK)
+                        : 0;
+});
+#else
+// The sums 2 * pawnHistory + continuation histories for one type of piece
+struct QuietRow {
+    sf_always_inline int operator[](Square s) const {
+        return 2 * ph[s] + c0[s] + c1[s] + c2[s] + c3[s] + c5[s];
+    }
+
+    const PawnHistoryRow& ph;
+    const HistoryRow &    c0, &c1, &c2, &c3, &c5;
+};
+#endif
 
 }  // namespace
 
@@ -449,105 +218,455 @@ MovePicker::MovePicker(const Position& p, Move ttm, int th, const CapturePieceTo
     stage       = ttm && pos.capture_stage(ttm) && pos.legal(ttm) ? TT : INIT_FIRST_STAGE;
 }
 
-// Assigns a numerical value to each move in a list, used for sorting.
-// Captures are ordered by Most Valuable Victim (MVV), preferring captures
-// with a good history. Quiet moves are ordered using the history tables.
-template<GenType Type>
-ExtMove* MovePicker::generate_and_score() {
+// The six rows of 64 squares in the histories that count for the quiet moves of a piece
+std::array<const char*, 6> MovePicker::history_rows(Piece pc) const {
 
-    static_assert(Type == CAPTURES || Type == QUIETS || Type == EVASIONS, "Wrong type");
+    const auto address = [](const auto& row) {
+        static_assert(sizeof(row) == 2 * SQUARE_NB);
+        return reinterpret_cast<const char*>(&row);
+    };
+    const auto& ch = continuationHistory;
+
+    return {address(sharedHistory->pawn_entry(pos)[pc]),
+            address((*ch[0])[pc]),
+            address((*ch[1])[pc]),
+            address((*ch[2])[pc]),
+            address((*ch[3])[pc]),
+            address((*ch[5])[pc])};
+}
+
+// The scores of the quiet moves need these rows for every type of piece we have, all at once,
+// and most of them have to come from far away.
+void MovePicker::prefetch_history_rows() const {
 
     const Color us = pos.side_to_move();
 
-    [[maybe_unused]] Bitboard threatByLesser[KING + 1];
-    if constexpr (Type == QUIETS)
-    {
-        threatByLesser[PAWN]   = 0;
-        threatByLesser[KNIGHT] = threatByLesser[BISHOP] = pos.threats_by(PAWN);
-        threatByLesser[ROOK] =
-          pos.threats_by(KNIGHT) | pos.threats_by(BISHOP) | threatByLesser[KNIGHT];
-        threatByLesser[QUEEN] = pos.threats_by(ROOK) | threatByLesser[ROOK];
-        threatByLesser[KING]  = 0;
-    }
-
-    const MoveList<Type> ml(pos);  // move generation
-
-    [[maybe_unused]] const Bitboard threats =
-      Type == CAPTURES && ml.size() ? pos.threats_by(ALL_PIECES) : 0;
-
-    const auto* mainHist = Type != CAPTURES ? &(*mainHistory)[us] : nullptr;
-    const auto* pawnHist = Type == QUIETS ? &sharedHistory->pawn_entry(pos) : nullptr;
-    const auto* ch0      = Type != CAPTURES ? continuationHistory[0] : nullptr;
-    const auto* ch1      = Type == QUIETS ? continuationHistory[1] : nullptr;
-    const auto* ch2      = Type == QUIETS ? continuationHistory[2] : nullptr;
-    const auto* ch3      = Type == QUIETS ? continuationHistory[3] : nullptr;
-    const auto* ch5      = Type == QUIETS ? continuationHistory[5] : nullptr;
-    const auto* lph =
-      Type == QUIETS && ply < LOW_PLY_HISTORY_SIZE ? &(*lowPlyHistory)[ply] : nullptr;
-
-    ExtMove* it = cur;
-    for (const Move move : ml)
-    {
-        ExtMove& m = *it++;
-        m          = move;
-
-        const Square    from          = m.from_sq();
-        const Square    to            = m.to_sq();
-        const Piece     pc            = pos.moved_piece(m);
-        const PieceType pt            = type_of(pc);
-        const Piece     capturedPiece = pos.piece_on(to);
-
-        if constexpr (Type == CAPTURES)
-            m.value = capture_entry(*captureHistory, pos, move, threats)
-                    + ScaledPieceValue<7>[capturedPiece];
-
-        else if constexpr (Type == QUIETS)
-        {
-            // Use a local accumulator to eliminate redundant stores to m.value
-
-            // histories
-            int value = 2 * (*mainHist)[m.raw()];
-            value += 2 * (*pawnHist)[pc][to];
-            value += (*ch0)[pc][to];
-            value += (*ch1)[pc][to];
-            value += (*ch2)[pc][to];
-            value += (*ch3)[pc][to];
-            value += (*ch5)[pc][to];
-
-            // penalty for moving to a square threatened by a lesser piece
-            // or bonus for escaping an attack by a lesser piece.
-            const int delta = bool(threatByLesser[pt] & from) - bool(threatByLesser[pt] & to);
-            value += ScaledPieceValue<20>[pt] * delta;
-
-            if (lph)
-                value += 8 * (*lph)[m.raw()] / (1 + ply);
-
-            // bonus for checks
-            if ((pos.check_squares(pt) & to) && pos.see_ge(m, -75))
-                value += 16384;
-
-            m.value = value;
-        }
-
-        else  // Type == EVASIONS
-        {
-            if (pos.capture_stage(m))
-                m.value = PieceValue[capturedPiece] + (1 << 28);
-            else
-                m.value = (*mainHist)[m.raw()] + (*ch0)[pc][to];
-        }
-    }
-    return it;
+    for (PieceType pt = PAWN; pt <= KING; ++pt)
+        if (pos.pieces(us, pt))
+            for (const char* row : history_rows(make_piece(us, pt)))
+            {
+                prefetch(row);
+                prefetch(row + 64);
+            }
 }
 
-// Returns the next move satisfying a predicate function.
+// Generates captures or evasions and assigns a numerical value to each move, used for ordering.
+// Captures are ordered by Most Valuable Victim (MVV), preferring captures with a good history.
+template<GenType Type>
+void MovePicker::generate_and_score() {
+
+    static_assert(Type == CAPTURES || Type == EVASIONS, "Wrong type");
+
+    const int n = count = int(generate<Type>(pos, moves) - moves);
+
+    [[maybe_unused]] const Bitboard threats = n ? pos.threats_by(ALL_PIECES) : 0;
+
+    const auto* mainHist = Type == EVASIONS ? &(*mainHistory)[pos.side_to_move()] : nullptr;
+    const auto* ch0      = Type == EVASIONS ? continuationHistory[0] : nullptr;
+
+    // The largest key is found on the way. To read the keys back in blocks right after they have
+    // been written one by one would have to wait for all these writes.
+    int best = NoKey;
+
+    for (int i = 0; i < n; ++i)
+    {
+        const Move   m             = moves[i];
+        const Square to            = m.to_sq();
+        const Piece  capturedPiece = pos.piece_on(to);
+
+        int value;
+        if constexpr (Type == CAPTURES)
+            value =
+              capture_entry(*captureHistory, pos, m, threats) + ScaledPieceValue<7>[capturedPiece];
+
+        else if (pos.capture_stage(m))
+            value = PieceValue[capturedPiece] + CaptureBonus;
+        else
+            value = (*mainHist)[m.raw()] + (*ch0)[pos.moved_piece(m)][to];
+
+        keys[i] = KeyScale * value - i;
+        best    = std::max(best, keys[i]);
+    }
+
+    // The keys are read in blocks
+    for (int i = 0; i < KeyBlock; ++i)
+        keys[n + i] = NoKey;
+
+    nextKey = best;
+}
+
+#ifdef USE_AVX512ICL
+// Generates all quiet moves and scores them, 16 at a time
+void MovePicker::generate_quiets() {
+
+    const Color us = pos.side_to_move();
+
+    // The six [piece][to] tables are summed up row by row for every type of piece there is.
+    // This touches each cache line once and lets the CPU load all of them at the same time.
+    QuietSums sums;
+    for (PieceType pt = PAWN; pt <= KING; ++pt)
+        if (pos.pieces(us, pt))
+            sums.sum(pt, history_rows(make_piece(us, pt)));
+
+    const int n = count = int(generate<QUIETS>(pos, moves) - moves);
+
+    const auto table = [](const auto& t) { return _mm512_load_si512(t.data()); };
+
+    // One byte for every square. Threats: bit 7 for all pieces, the next ones for each type.
+    const int*    mainHist = reinterpret_cast<const int*>(&(*mainHistory)[us]);
+    const __m512i board    = _mm512_loadu_si512(pos.piece_array().data());
+    const __m512i threats  = masks_by_square(_mm512_loadu_si512(pos.all_threats()));
+    const __m512i slots    = _mm512_loadu_si512(QuietSums::Slots.data());
+    const __m512i checks   = masks_by_square(_mm512_loadu_si512(pos.all_check_squares()));
+
+    const __m512i lanes = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(AllSquares));
+    const __m512i noKey = _mm512_set1_epi32(NoKey);
+    __m512i       best  = noKey;
+
+    for (int i = 0; i < n; i += 16)
+    {
+        const u16     valid = u16(_bzhi_u32(0xFFFF, std::min(n - i, 16)));
+        const __m512i zero  = _mm512_setzero_si512();
+        const __m512i m =
+          _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(moves + i)));
+
+        // Byte lookups use the lowest six bits of an index, those of 16 numbers the lowest four
+        const auto byte = [](__m512i index, __m512i bytes) {
+            return _mm512_maskz_permutexvar_epi8(0x1111111111111111, index, bytes);
+        };
+
+        const __m512i from        = _mm512_srli_epi32(m, Move::FromSqShift);
+        const __m512i pc          = byte(from, board);
+        const __m512i threatsTo   = byte(m, threats);
+        const __m512i threatsFrom = byte(from, threats);
+
+        const __m512i cell =
+          _mm512_ternarylogic_epi32(_mm512_permutexvar_epi32(pc, table(RowStart)),
+                                    _mm512_permutexvar_epi8(m, slots), _mm512_set1_epi32(63), 0xF8);
+
+        // histories
+        __m512i       value = _mm512_mask_i32gather_epi32(zero, valid, cell, sums.rows, 4);
+        const __m512i main  = _mm512_mask_i32gather_epi32(zero, valid, m, mainHist, 2);
+        value = _mm512_add_epi32(value, _mm512_srai_epi32(_mm512_slli_epi32(main, 16), 15));
+
+        // penalty for moving to a square threatened by a lesser piece
+        // or bonus for escaping an attack by a lesser piece.
+        const __m512i lesser = _mm512_permutexvar_epi32(pc, table(LesserBits));
+        const __m512i weight = _mm512_permutexvar_epi32(pc, table(PieceWeight<LesserWeight>));
+        const u16     into   = _mm512_test_epi32_mask(threatsTo, lesser);
+        const u16     outOf  = _mm512_test_epi32_mask(threatsFrom, lesser);
+        value                = _mm512_mask_sub_epi32(value, into, value, weight);
+        value                = _mm512_mask_add_epi32(value, outOf, value, weight);
+
+        // bonus for checks that do not lose material
+        const u32 giving =
+          valid
+          & _mm512_test_epi32_mask(byte(m, checks), _mm512_permutexvar_epi32(pc, table(CheckBit)));
+        if (giving)
+        {
+            u32 good = 0;
+            for (u32 b = giving; b; b &= b - 1)
+            {
+                const int k = lsb(b);
+                good |= u32(pos.see_ge(moves[i + k], -75)) << k;
+            }
+            value = _mm512_mask_add_epi32(value, u16(good), value, _mm512_set1_epi32(CheckBonus));
+        }
+
+        const __m512i number = _mm512_add_epi32(lanes, _mm512_set1_epi32(i));
+        const __m512i key =
+          _mm512_mask_sub_epi32(noKey, valid, _mm512_slli_epi32(value, KeyShift), number);
+        _mm512_storeu_si512(keys + i, key);
+        best = _mm512_max_epi32(best, key);
+    }
+
+    finish_quiets(_mm512_reduce_max_epi32(best));
+}
+#else
+// Generates all quiet moves in the order of generate<QUIETS>() and scores them where they are
+// made: what depends only on the piece and on the square it leaves is added up once, and what
+// concerns only a few moves is added to these afterwards.
+void MovePicker::generate_quiets() {
+
+    pos.ensure_check_info();
+
+    const Color     us       = pos.side_to_move();
+    const Square    ksq      = pos.square<KING>(us);
+    const Bitboard  occupied = pos.pieces();
+    const Bitboard  pinned   = pos.blockers_for_king(us);
+    const Bitboard* threats  = pos.all_threats();
+    const Bitboard  attacked = threats[ALL_PIECES];
+    const auto&     mainHist = (*mainHistory)[us];
+
+    Bitboard threatByLesser[KING + 1];
+    threatByLesser[PAWN]   = 0;
+    threatByLesser[KNIGHT] = threatByLesser[BISHOP] = threats[PAWN];
+    threatByLesser[ROOK]  = threats[KNIGHT] | threats[BISHOP] | threatByLesser[KNIGHT];
+    threatByLesser[QUEEN] = threats[ROOK] | threatByLesser[ROOK];
+    threatByLesser[KING]  = 0;
+
+    const auto& pawnHist = sharedHistory->pawn_entry(pos);
+    const auto  row_of   = [&](PieceType pt) {
+        const Piece pc = make_piece(us, pt);
+        return QuietRow{pawnHist[pc],
+                        (*continuationHistory[0])[pc],
+                        (*continuationHistory[1])[pc],
+                        (*continuationHistory[2])[pc],
+                        (*continuationHistory[3])[pc],
+                        (*continuationHistory[5])[pc]};
+    };
+
+    // Bonus for a piece that is attacked by a lesser one
+    const auto standing = [&](PieceType pt, Square from) {
+        return ScaledPieceValue<LesserWeight>[pt] * bool(threatByLesser[pt] & from);
+    };
+
+    // Bonus for a check that does not lose material
+    const auto check = [&](Move m) { return pos.see_ge(m, -75) ? CheckBonus : 0; };
+
+    // Number of the targets below a square
+    const auto below = [](Bitboard targets, Square to) {
+        return popcount(targets & (square_bb(to) - 1));
+    };
+
+    int n    = 0;
+    int best = NoKey;  // largest key before what is taken off afterwards
+
+    // Pawns
+    const auto     push     = [&](Bitboard b) { return us == WHITE ? b << 8 : b >> 8; };
+    const auto     pawnRow  = row_of(PAWN);
+    const int      up       = pawn_push(us);
+    const Bitboard pawns    = pos.pieces(us, PAWN) & (~pinned | file_bb(ksq));
+    const Bitboard checks   = pos.check_squares(PAWN);
+    const Bitboard lastRank = us == WHITE ? Rank8BB : Rank1BB;
+    const Bitboard single   = push(pawns) & ~occupied;
+    const Bitboard twice    = push(single & (us == WHITE ? Rank3BB : Rank6BB)) & ~occupied;
+
+    for (int step = up; step != 3 * up; step += up)
+    {
+        const Bitboard targets = step == up ? single & ~lastRank : twice;
+        const int      first   = n;
+
+        for (Bitboard b = targets; b; ++n)
+        {
+            const Square to = pop_lsb(b);
+            const Move   m(Square(to - step), to);
+
+            moves[n] = m;
+            keys[n]  = KeyScale * (pawnRow[to] + 2 * mainHist[m.raw()]) - n;
+            best     = std::max(best, keys[n]);
+        }
+
+        for (Bitboard b = targets & checks; b;)
+        {
+            const Square to    = pop_lsb(b);
+            const int    value = check(Move(Square(to - step), to));
+
+            int& key = keys[first + below(targets, to)];
+            key += KeyScale * value;
+            best = std::max(best, key);
+        }
+    }
+
+    for (Bitboard b = single & lastRank; b;)
+    {
+        const Square to = pop_lsb(b), from = Square(to - up);
+        const int    value = standing(PAWN, from) + pawnRow[to];
+
+        for (PieceType pt : {ROOK, BISHOP, KNIGHT})
+        {
+            const Move m = Move::make<PROMOTION>(from, to, pt);
+
+            moves[n] = m;
+            keys[n]  = KeyScale * (value + 2 * mainHist[m.raw()]) - n;
+            best     = std::max(best, keys[n]);
+            ++n;
+        }
+    }
+
+    // Pieces. The pinned ones come after the others of their kind, pinned knights cannot move.
+    for (PieceType pt = KNIGHT; pt <= KING; ++pt)
+    {
+        Bitboard free = pos.pieces(us, pt) & ~pinned;
+        Bitboard tied = pt != KNIGHT ? pos.pieces(us, pt) & pinned : 0;
+
+        if (!(free | tied))
+            continue;
+
+        const auto     row     = row_of(pt);
+        const Bitboard lesser  = threatByLesser[pt];
+        const int      penalty = ScaledPieceValue<LesserWeight>[pt];
+
+        do
+        {
+            const Square from    = pop_lsb(free ? free : tied);
+            Bitboard     targets = ~occupied
+    #ifdef USE_AVX2
+                             & Attacks::piece_attacks_bb(make_piece(us, pt), from, occupied);
+    #else
+                             & Attacks::attacks_bb(pt, from, occupied);
+    #endif
+            if (pinned & from)
+                targets &= Attacks::line_bb(ksq, from);
+            if (pt == KING)
+                targets &= ~attacked;
+
+            const int base  = standing(pt, from);
+            const int first = n;
+
+            for (Bitboard b = targets; b; ++n)
+            {
+                const Square to = pop_lsb(b);
+                const Move   m(from, to);
+                const int    value = base - (penalty & -int(lesser >> to & 1)) + row[to]
+                                + 2 * mainHist[m.raw()];
+
+                moves[n] = m;
+                keys[n]  = KeyScale * value - n;
+                best     = std::max(best, keys[n]);
+            }
+
+            for (Bitboard b = targets & pos.check_squares(pt); b;)
+            {
+                const Square to  = pop_lsb(b);
+                int&         key = keys[first + below(targets, to)];
+                key += KeyScale * check(Move(from, to));
+                best = std::max(best, key);
+            }
+        } while (free | tied);
+    }
+
+    if (pos.can_castle(us & ANY_CASTLING))
+        for (CastlingRights cr : {us & KING_SIDE, us & QUEEN_SIDE})
+        {
+            if (!pos.can_castle(cr) || pos.castling_impeded(cr))
+                continue;
+
+            const Square rookSquare = pos.castling_rook_square(cr);
+            const Square to         = relative_square(us, rookSquare > ksq ? SQ_G1 : SQ_C1);
+
+            if (!(Attacks::between_bb(ksq, to) & attacked) && !(pinned & rookSquare))
+            {
+                const Move m = Move::make<CASTLING>(ksq, rookSquare);
+                const int  value =
+                  standing(KING, ksq) + row_of(KING)[rookSquare] + 2 * mainHist[m.raw()];
+
+                moves[n] = m;
+                keys[n]  = KeyScale * value - n;
+                best     = std::max(best, keys[n]);
+                ++n;
+            }
+        }
+
+    count = n;
+
+    // The keys are read in blocks
+    for (int i = 0; i < KeyBlock; ++i)
+        keys[n + i] = NoKey;
+
+    finish_quiets(best);
+}
+#endif
+
+// The part of the scores that only the plies near the root have, and the first move, if the given
+// key is not that of the first move already
+void MovePicker::finish_quiets(int best) {
+
+    if (ply < LOW_PLY_HISTORY_SIZE)
+        for (int i = 0; i < count; ++i)
+            keys[i] += KeyScale * (8 * (*lowPlyHistory)[ply][moves[i].raw()] / (1 + ply));
+
+    out.fill(0);
+
+    if (ply < LOW_PLY_HISTORY_SIZE || (best != NoKey && keys[-best & (KeyScale - 1)] != best))
+        best = largest_key_below(FirstKey);
+
+    nextKey = best;
+}
+
+// Returns the largest key of the list below the given one. Often only a few of the moves are ever
+// asked for, so this costs less than to sort them.
+int MovePicker::largest_key_below(int key) const {
+
+    // A number of whole blocks, so that compilers need no loop for a remainder
+    const int end = (count + KeyBlock - 1) & -KeyBlock;
+
+    // Taken as unsigned numbers, the differences to smaller keys are larger than those to others
+    u32 best = 0;
+
+    for (int i = 0; i < end; ++i)
+        best = std::max(best, u32(keys[i]) - u32(key));
+
+    return best >> 31 ? int(best + u32(key)) : NoKey;
+}
+
+// Takes the next move out of the list and looks for the one after it right away: that is done
+// beside the search of the move.
+Move MovePicker::next_in_order() {
+
+    const Move move = moves[-nextKey & (KeyScale - 1)];
+    nextKey         = largest_key_below(nextKey);
+    return move;
+}
+
+// Returns the best quiet move that is not out yet and has a score of more than the given one,
+// but never the TT move.
+Move MovePicker::best_quiet(int score) {
+
+    while (nextKey > KeyScale * score)
+    {
+        const int number = -nextKey & (KeyScale - 1);
+        out[number / 64] |= 1ULL << (number % 64);
+
+        if (const Move move = next_in_order(); move != ttMove)
+            return move;
+    }
+    return Move::none();
+}
+
+// Closes the gaps in the list when all quiet moves with a score of at least the limit are out:
+// each one is filled with the first of the moves that are left.
+void MovePicker::close_gaps() {
+
+    restBegin = 0;
+    for (int first = 0; first < count; first += 64)
+        for (u64 b = out[first / 64]; b; ++restBegin)
+        {
+            const int gap = first + int(pop_lsb(b));
+
+            keys[gap]  = keys[restBegin];
+            moves[gap] = moves[restBegin];
+        }
+    rest = restBegin;
+}
+
+// Returns the next one of the other quiet moves, either those above the threshold for good quiet
+// moves or those below, in no special order.
+template<bool Good>
+Move MovePicker::next_rest() {
+
+    while (rest < count)
+    {
+        const int i = rest++;
+        if ((keys[i] > KeyScale * GoodQuietThreshold) == Good && moves[i] != ttMove)
+            return moves[i];
+    }
+    return Move::none();
+}
+
+// Returns the best capture or evasion satisfying a predicate function.
 // This never returns the TT move, as it was emitted before.
 template<typename Pred>
 Move MovePicker::select(Pred filter) {
 
-    for (; cur < endCur; ++cur)
-        if (*cur != ttMove && filter())
-            return *cur++;
+    while (nextKey != NoKey)
+    {
+        const int  score = score_of(nextKey);
+        const Move move  = next_in_order();
+
+        if (move != ttMove && filter(move, score))
+            return move;
+    }
 
     return Move::none();
 }
@@ -557,7 +676,8 @@ Move MovePicker::select(Pred filter) {
 // picking the move with the highest score from a list of generated moves.
 Move MovePicker::next_move() {
 
-    constexpr int goodQuietThreshold = -14000;
+    // Quiet moves with at least this score are given out in descending order
+    const int limit = -3560 * depth;
 dispatch:
     switch (stage)
     {
@@ -567,64 +687,87 @@ dispatch:
         return ttMove;
 
     case INIT_FIRST_STAGE :
-        cur = endBadMoves = moves;
-
         if (first_stage == EVASION)
-            endCur = generate_and_score<EVASIONS>();
+            generate_and_score<EVASIONS>();
         else
-            endCur = generate_and_score<CAPTURES>();
-
-        partial_insertion_sort(cur, endCur, std::numeric_limits<int>::min());
+        {
+            // The quiet moves come next, if no capture is good enough
+            if (first_stage == GOOD_CAPTURE && !skipQuiets)
+                prefetch_history_rows();
+            generate_and_score<CAPTURES>();
+        }
 
         stage = first_stage;
         goto dispatch;
 
     case GOOD_CAPTURE :
-        if (Move move = select([&]() {
-                if (pos.see_ge(*cur, -cur->value / 18))
+        if (const Move move = select([&](Move m, int score) {
+                if (pos.see_ge(m, -score / 18))
                     return true;
-                *endBadMoves++ = *cur;
+                badCaptures[badCount++] = m;
                 return false;
             }))
             return move;
 
-        endBadCaptures = endBadMoves;
-
         if (!skipQuiets)
-        {
-            // initialize quiet moves
-            cur    = endBadMoves;
-            endCur = generate_and_score<QUIETS>();
+            generate_quiets();
 
-            partial_insertion_sort(cur, endCur, -3560 * depth);
-
-            stage = GOOD_QUIET;
-            [[fallthrough]];
-
-        case GOOD_QUIET :
-            if (Move move = select([&]() {
-                    if (cur->value > goodQuietThreshold)
-                        return true;
-                    *endBadMoves++ = *cur;
-                    return false;
-                }))
-                return move;
-        }
-
-        // Prepare the pointers to loop over the bad captures
-        cur    = moves;
-        endCur = endBadMoves;
-
-        stage = BAD_MOVES;
+        stage = GOOD_QUIET;
         [[fallthrough]];
 
-    case BAD_MOVES :
+    case GOOD_QUIET :
+        if (!skipQuiets)
+        {
+            if (const Move move = best_quiet(std::max(GoodQuietThreshold, limit - 1)))
+                return move;
+
+            if (limit > GoodQuietThreshold)
+                close_gaps();
+        }
+
+        stage = GOOD_REST;
+        [[fallthrough]];
+
+    case GOOD_REST :
+        if (!skipQuiets && limit > GoodQuietThreshold)
+            if (const Move move = next_rest<true>())
+                return move;
+
+        stage = BAD_CAPTURE;
+        [[fallthrough]];
+
+    case BAD_CAPTURE :
+        if (badNext < badCount)
+            return badCaptures[badNext++];
+
+        stage = BAD_QUIET;
+        [[fallthrough]];
+
+    case BAD_QUIET :
+        if (!skipQuiets)
+        {
+            if (limit <= GoodQuietThreshold)
+            {
+                if (const Move move = best_quiet(limit - 1))
+                    return move;
+
+                close_gaps();
+            }
+            rest = restBegin;
+        }
+
+        stage = BAD_REST;
+        [[fallthrough]];
+
+    case BAD_REST :
+        return skipQuiets ? Move::none() : next_rest<false>();
+
     case QSEARCH :
     case EVASION :
-        return select([]() { return true; });
+        return select([](Move, int) { return true; });
 
     case PROBCUT :
-        return select([&]() { return pos.see_ge(*cur, threshold); });
+        return select([&](Move m, int) { return pos.see_ge(m, threshold); });
 
     default :
         assert(false);
@@ -632,10 +775,6 @@ dispatch:
     }
 }
 
-void MovePicker::skip_quiet_moves() {
-    skipQuiets = true;
-    if (stage == BAD_MOVES || stage == GOOD_QUIET)
-        endCur = endBadMoves = endBadCaptures;  // discards current-stage and bad quiet moves
-}
+void MovePicker::skip_quiet_moves() { skipQuiets = true; }
 
 }  // namespace Stockfish

@@ -353,8 +353,15 @@ struct DirtyPawnPairs {
 
 struct Dirties {
     DirtyPiece     dirtyPiece;
-    DirtyThreats   dirtyThreats;
     DirtyPawnPairs dirtyPawnPairs;
+
+    // With AVX512ICL do_move() only stores the board before the move, and the list of
+    // threats is made from it when an accumulator update asks for it for the first time.
+    // About four moves out of ten are taken back before that happens.
+    bool                         threatsPending = false;
+    std::array<Piece, SQUARE_NB> boardBefore;
+
+    DirtyThreats dirtyThreats;
 };
 
     #define ENABLE_INCR_OPERATORS_ON(T) \

@@ -35,18 +35,6 @@ enum GenType {
     ALL
 };
 
-struct ExtMove: public Move {
-    int value;
-
-    void operator=(Move m) { data = m.raw(); }
-
-    // Inhibit unwanted implicit conversions to Move
-    // with an ambiguity that yields to a compile error.
-    operator float() const = delete;
-};
-
-inline bool operator<(const ExtMove& f, const ExtMove& s) { return f.value < s.value; }
-
 template<GenType>
 Move* generate(const Position& pos, Move* moveList);
 
