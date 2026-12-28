@@ -37,13 +37,16 @@
 #include <utility>
 
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <poll.h>
 #include <unistd.h>
 #include <limits.h>
@@ -201,6 +204,43 @@ struct InitLock {
     explicit InitLock(UniqueFd lock_fd) :
         lock_fd_(std::move(lock_fd)) {}
 };
+
+#if defined(__linux__) && !defined(__ANDROID__) && defined(O_TMPFILE)
+    #define HAS_HUGE_TMPFS
+
+// Before Linux 6.1, which added MADV_COLLAPSE, a memfd gets huge pages only where the administrator
+// allows it (transparent_hugepage/shmem_enabled, by default "never"). A tmpfs mounted with huge=always
+// has them regardless. Mounting needs no privileges inside a user namespace of one's own: a short-lived
+// child makes one and opens an unnamed file there. The mount is visible to nobody else and disappears
+// with the last descriptor or mapping of the file.
+inline UniqueFd create_huge_memfd() noexcept {
+    // A zero-length madvise only validates the advice: where MADV_COLLAPSE exists, a memfd will do
+    if (madvise(nullptr, 0, MADV_COLLAPSE) == 0)
+        return {};
+
+    // The child borrows our memory and descriptor table while we are suspended, so that nothing
+    // needs to be copied and the descriptor it opens is ours.
+    alignas(16) char stack[16384];
+    int              fd    = -1;
+    const pid_t      child = clone(
+      [](void* arg) {
+          if (mount("none", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                         "huge=always,size=0,mode=0700")
+              == 0)
+              *static_cast<int*>(arg) = ::open("/tmp", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+          return 0;
+      },
+      stack + sizeof(stack),
+      CLONE_VM | CLONE_VFORK | CLONE_FILES | CLONE_NEWUSER | CLONE_NEWNS | SIGCHLD, &fd);
+
+    if (child != -1)
+        while (waitpid(child, nullptr, 0) < 0 && errno == EINTR)
+        {}
+
+    return UniqueFd(fd);
+}
+
+#endif
 
 template<typename T>
 class SharedMemory {
@@ -504,8 +544,12 @@ class SharedMemory {
             if (creator)
             {
 #if defined(MFD_CLOEXEC)
-                // Failed to get it from a peer (no peers, or only dead peers), so create
-                memfd.reset(memfd_create("replicated_data", MFD_CLOEXEC));
+                    // Failed to get it from a peer (no peers, or only dead peers), so create
+    #ifdef HAS_HUGE_TMPFS
+                memfd = create_huge_memfd();
+                if (!memfd.is_valid())
+    #endif
+                    memfd.reset(memfd_create("replicated_data", MFD_CLOEXEC));
                 if (!memfd.is_valid())
                     return false;
 #else
