@@ -178,64 +178,86 @@ constexpr auto IncomingInclusions = [] {
 
 #ifdef USE_AVX512ICL
 
-static u64 non_zero(__m512i v) { return _mm512_test_epi8_mask(v, v); }
-static u64 non_king(__m512i v) {
-    return non_zero(_mm512_and_si512(v, _mm512_set1_epi8(~Geometry::PBIT_KING)));
-}
+// Bits for the pieces around a square. A pawn attacks no further than to the next square, so the
+// bits for its attacks, and the one of its victims, are kept for that square only.
+constexpr u8 ANY_PAWN    = 0x40;
+constexpr u8 PAWN_VICTIM = 0x80;  // knights and rooks
 
-static u64 ray_flip(u64 br) { return (br << 32) | (br >> 32); }
-static u64 ray_fill(u64 br) {
-    br = (br + 0x7E7E7E7E7E7E7E7EULL) & 0x8080808080808080ULL;
-    return br - (br >> 7);
-}
+constexpr auto PieceBits = [] {
+    std::array<u8, 16> bits{};
+    for (Color c : {WHITE, BLACK})
+        for (PieceType pt : {PAWN, KNIGHT, BISHOP, ROOK, QUEEN})
+            bits[make_piece(c, pt)] = u8(PieceToPieceBit[make_piece(c, pt)])
+                                    | (pt == PAWN ? ANY_PAWN : 0)
+                                    | (pt == KNIGHT || pt == ROOK ? PAWN_VICTIM : 0);
+    return bits;
+}();
 
-inline __m512i rayspace_permutation_for(Square s) {
-    return _mm512_loadu_epi8(Permuations[s].data());
-}
+constexpr u64 NextSquare = 0xFF00;
+constexpr u64 AnySquare  = 0x0101010101010101ULL * u8(~(PBIT_PAWN | PAWN_VICTIM));
 
-inline __m512i permute_board(__m512i squares, __m512i board) {
-    return _mm512_permutexvar_epi8(squares, board);
-}
+// What stands around a square: 16 places, by turns one a knight's move away and the first piece on
+// a line, clockwise from the north. If there is none, the bits are 0.
+struct Surroundings {
+    __m512i raySquares;
+    __m128i squares, bits;
 
-inline __m512i permute_board(__m512i squares, const std::array<Piece, SQUARE_NB>& board) {
-    return permute_board(squares, _mm512_loadu_epi8(board.data()));
-}
+    Surroundings(__m512i board, Square s) {
+        raySquares           = _mm512_loadu_epi8(Permuations[s].data());
+        const __m512i pieces = _mm512_permutex2var_epi8(board, raySquares, _mm512_setzero_si512());
+        const __m512i lut    = _mm512_broadcast_i32x4(_mm_loadu_epi8(PieceBits.data()));
+        const __m512i all    = _mm512_and_si512(_mm512_shuffle_epi8(lut, pieces),
+                                                _mm512_set1_epi64(AnySquare | NextSquare));
 
-// All squares but those of the ray that holds the square s. No ray holds the square of a
-// knight's move (bit 0 of a byte, ray_fill() does not see it) or the focus itself.
-inline u64 exclusion_mask(__m512i squares, Square s) {
-    return ~(ray_fill(_mm512_cmpeq_epi8_mask(squares, _mm512_set1_epi8(s))) << 1);
-}
+        // The ends of the lines are taken for pieces, so that 16 bits are set
+        const u64 o       = _mm512_test_epi8_mask(pieces, pieces) | 0x8181818181818181ULL;
+        const u64 closest = o & ~(o - 0x0303030303030303ULL);
 
-inline __m512i convert_pieces_to_pbit(__m512i squares, __m512i pieces) {
-    const u64 valid = _mm512_cmpneq_epi8_mask(squares, _mm512_set1_epi8(SQ_NONE));
-    return _mm512_maskz_shuffle_epi8(
-      valid, _mm512_broadcast_i32x4(_mm_loadu_epi8(PieceToPieceBit.data())), pieces);
-}
+        squares = _mm512_castsi512_si128(_mm512_maskz_compress_epi8(closest, raySquares));
+        bits    = _mm512_castsi512_si128(_mm512_maskz_compress_epi8(closest, all));
+    }
 
-inline u64 find_closest(__m512i pbit) {
-    const u64 occupied = non_zero(pbit);
-    const u64 o        = occupied | 0x8181818181818181ULL;
-    // Every occupied bit is set in o, so only bits cleared by the
-    // subtraction can survive. This lets the mask use AND-NOT directly.
-    return occupied & ~(o - 0x0303030303030303ULL);
-}
+    // Number of the line that leads to a square, 8 if there is none
+    usize line_to(Square s) const {
+        const u64 at = _mm512_cmpeq_epi8_mask(raySquares, _mm512_set1_epi8(char(s)));
+        return _tzcnt_u64(at & ~0x0101010101010101ULL) / 8;
+    }
+};
 
-inline u64 outgoing_threats(Piece pc, __m512i pbit, u64 closest) {
-    return OutgoingThreatsMask[pc]
-         & non_zero(_mm512_and_si512(pbit, _mm512_set1_epi8(OutgoingInclusions[pc]))) & closest;
-}
+// Of two pieces of different types only one can threaten the other, as the threats of bishops and
+// rooks against queens are not counted. If they are of the same type, one threat stands for both.
+// So there is at most one threat for each of the 16 places.
+struct alignas(32) ContactBits {
+    std::array<u8, 16> any{};       // threat in whatever direction
+    std::array<u8, 16> outgoing{};  // threat of the piece in the middle
+};
 
-inline u64 incoming_threats(Piece pc, __m512i pbit, u64 closest) {
-    return non_zero(
-             _mm512_and_si512(_mm512_and_si512(pbit, _mm512_loadu_epi8(IncomingThreatsMask.data())),
-                              _mm512_set1_epi8(IncomingInclusions[pc])))
-         & closest;
-}
+// Number 0 is used for the threats of sliders through the square in the middle: the bits of the
+// sliders on four lines, and of the queen
+constexpr auto Contacts = [] {
+    std::array<ContactBits, 16> contacts{};
+    for (Color c : {WHITE, BLACK})
+        for (PieceType pt : {PAWN, KNIGHT, BISHOP, ROOK, QUEEN})
+            for (int i = 0; i < 16; ++i)
+            {
+                const Piece pc     = make_piece(c, pt);
+                const int   square = 8 * (i / 2) + i % 2;
 
-inline u64 find_sliders(__m512i pbit, u64 closest) {
-    return non_zero(_mm512_and_si512(pbit, _mm512_loadu_epi8(SliderMask.data()))) & closest;
-}
+                if (OutgoingThreatsMask[pc] >> square & 1)
+                    contacts[pc].outgoing[i] =
+                      pt == PAWN ? PAWN_VICTIM : (OutgoingInclusions[pc] & ~PBIT_PAWN) | ANY_PAWN;
+
+                contacts[pc].any[i] =
+                  contacts[pc].outgoing[i]
+                  | (IncomingInclusions[pc] & ~PieceToPieceBit[pc] & IncomingThreatsMask[square]);
+            }
+    for (int i = 0; i < 4; ++i)
+    {
+        contacts[0].any[i]      = SliderMask[8 * i + 1];
+        contacts[0].outgoing[i] = PBIT_QUEEN;
+    }
+    return contacts;
+}();
 
 #endif
 

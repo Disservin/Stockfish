@@ -54,6 +54,8 @@ static_assert((CORRHIST_BASE_SIZE & (CORRHIST_BASE_SIZE - 1)) == 0,
 // when we update values with the << operator
 template<typename T, int D, bool Shared = false>
 struct StatsEntry {
+    static constexpr int Limit = D;
+
     static_assert(std::is_integral_v<T> && std::is_signed_v<T>, "Not a signed integer type");
     static_assert(D > 0 && D <= std::numeric_limits<T>::max()
                     && D <= std::numeric_limits<int>::max() / D,
@@ -143,7 +145,8 @@ auto& capture_entry(History& history, const Position& pos, Move m, Bitboard thre
 }
 
 // PieceToHistory is like ButterflyHistory but is addressed by a move's [piece][to]
-using PieceToHistory = AtomicStats<i16, 30000, PIECE_NB, SQUARE_NB>;
+using PieceToHistory    = AtomicStats<i16, 30000, PIECE_NB, SQUARE_NB>;
+using ContinuationEntry = StatsEntry<i16, 30000, true>;
 
 // ContinuationHistory is the combined history of a given pair of moves, usually
 // the current one given a previous one. The nested history table is based on
@@ -152,6 +155,7 @@ using ContinuationHistory = MultiArray<PieceToHistory, PIECE_NB, SQUARE_NB>;
 
 // PawnHistory is addressed by the pawn structure and a move's [piece][to]
 using PawnHistory = DynStats<AtomicStats<i16, 8192, PIECE_NB, SQUARE_NB>, PAWN_HISTORY_BASE_SIZE>;
+using PawnHistoryEntry = StatsEntry<i16, 8192, true>;
 
 // Correction histories record differences between the static evaluation of
 // positions and their search score. It is used to improve the static evaluation
@@ -191,17 +195,22 @@ struct ContinuationHistoryBlock {
 
 // Set of histories shared between groups of threads. To avoid excessive
 // cross-node data transfer, histories are shared only between threads
-// on a given NUMA node. The passed size must be a power of two to make
-// the indexing more efficient. Threads that write to the same entries slow each other
-// down, so in groups of more than eight every two of them have continuation histories of their own.
+// on a given NUMA node. Threads that are not bound share the histories of
+// moves only with those on the same half of the L3 caches, but the corrections of the
+// static evaluation, which gain most from every thread that adds to them, with all.
+// The passed size must be a power of two to make the indexing more efficient.
+// Threads that write to the same entries slow each other down, so in groups of
+// more than eight every two of them have continuation histories of their own.
 struct SharedHistories {
-    SharedHistories(usize threadCount) :
-        correctionHistory(threadCount),
+    SharedHistories(usize threadCount, usize correctingThreadCount) :
+        correctionHistory(correctingThreadCount),
         continuationHistoryParts(threadCount > 8 ? threadCount / 2 : 1),
         continuationHistoryBlocks(
           make_unique_large_page<ContinuationHistoryBlock[]>(continuationHistoryParts)),
         pawnHistory(threadCount) {
         assert((threadCount & (threadCount - 1)) == 0 && threadCount != 0);
+        assert((correctingThreadCount & (correctingThreadCount - 1)) == 0
+               && correctingThreadCount != 0);
         sizeMinus1         = correctionHistory.get_size() - 1;
         pawnHistSizeMinus1 = pawnHistory.get_size() - 1;
     }

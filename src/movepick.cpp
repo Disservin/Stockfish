@@ -24,7 +24,7 @@
 #include <initializer_list>
 #include <limits>
 
-#ifdef USE_AVX512ICL
+#ifdef USE_AVX2
     #include <immintrin.h>
 #elif defined(USE_NEON)
     #include <arm_neon.h>
@@ -64,7 +64,8 @@ constexpr int LesserWeight = 20;  // times the piece: attacked by a lesser piece
 constexpr int CheckBonus   = 16384;
 
 constexpr int GoodQuietThreshold = -14000;
-constexpr int CaptureBonus       = 1 << 20;  // puts captures before all other evasions
+constexpr int NoScore            = -(1 << 22);  // below all others
+constexpr int CaptureBonus       = 1 << 20;     // puts captures before all other evasions
 
 // The key of a move is KeyScale * score - number of the move in the list. The moves are given
 // out by descending keys, so by descending scores and in their old order if these are equal.
@@ -75,6 +76,23 @@ constexpr int FirstKey = 1 << 30;  // above all others
 static_assert(KeyScale >= MAX_MOVES);
 
 constexpr int score_of(int key) { return (key + KeyScale - 1) >> KeyShift; }
+
+#ifdef USE_AVX2
+// Adds the vector to each eight of so many numbers. Returns the largest sums, taken as unsigned.
+template<int Size>
+sf_always_inline __m256i largest_sum(const int* numbers, __m256i v) {
+
+    const auto sum = [&](int i) {
+        return _mm256_add_epi32(v,
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(numbers + i)));
+    };
+
+    __m256i largest = _mm256_max_epu32(sum(0), sum(8));
+    UNROLLED_FOR (int i = 16; i < Size; i += 16)
+        largest = _mm256_max_epu32(largest, _mm256_max_epu32(sum(i), sum(i + 8)));
+    return largest;
+}
+#endif
 
 // Fold the move-ordering weights into the lookup tables at compile time.
 template<int Scale>
@@ -273,30 +291,29 @@ std::array<const char*, 6> MovePicker::history_rows(Piece pc) const {
 }
 
 // The scores of the quiet moves need these rows for every type of piece we have, all at once,
-// and most of them have to come from far away. Always inline, because GCC 12 and 13 drop every
-// call of a function that does nothing but prefetch. Not on x86 CPUs without AVX2: on Ivy Bridge
-// a prefetch of a line that is in the cache already takes 43 cycles.
+// and most of them have to come from far away: they do not fit into the caches, or another thread
+// has written there. Always inline, because GCC 12 and 13 drop every call of a function that does
+// nothing but prefetch. Not on x86 CPUs without AVX2: on Ivy Bridge a prefetch of a line that is
+// in the cache already takes 43 cycles.
 sf_always_inline void MovePicker::prefetch_history_rows() const {
 
 #if !defined(USE_SSE2) || defined(USE_AVX2)
-    #if defined(USE_AVX2) && !defined(USE_AVX512ICL)
-    // Only the rows of the last two moves: the others have been in use two plies before
-    constexpr int First = 1, Last = 2;
-    #else
-    constexpr int First = 0, Last = 5;
-    #endif
-
     const Color us   = pos.side_to_move();
-    const auto  rows = history_rows(make_piece(us, NO_PIECE_TYPE));
+    const auto  rows = history_rows(make_piece(us, KING));
 
     ROLLED_FOR (PieceType pt = PAWN; pt <= KING; ++pt)
-        if (pos.pieces(us, pt))
-            UNROLLED_FOR (int k = First; k <= Last; ++k)
-            {
-                const char* row = rows[k] + 2 * SQUARE_NB * pt;
-                prefetch(row);
-                prefetch(row + 64);
-            }
+    {
+        // For a type that we do not have, the rows of the king once more: whether it is there is
+        // asked for both sides in turn, and a jump would often be foretold wrongly.
+        const isize there = -isize(bool(pos.pieces(us, pt)));
+        const isize back  = there & (2 * SQUARE_NB * (pt - KING));
+
+        UNROLLED_FOR (int k = 0; k < int(rows.size()); ++k)
+        {
+            prefetch(rows[k] + back);
+            prefetch(rows[k] + back + 64);
+        }
+    }
 #endif
 }
 
@@ -306,6 +323,10 @@ template<GenType Type>
 sf_never_inline void MovePicker::generate_and_score() {
 
     static_assert(Type == CAPTURES || Type == EVASIONS, "Wrong type");
+
+    // The quiet moves come next, if no capture is good enough
+    if (Type == CAPTURES && first_stage == GOOD_CAPTURE && !skipQuiets)
+        prefetch_history_rows();
 
     const int n = count = int(generate<Type>(pos, moves) - moves);
 
@@ -372,6 +393,15 @@ sf_never_inline void MovePicker::generate_quiets() {
     const __m512i lanes = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(AllSquares));
     const __m512i noKey = _mm512_set1_epi32(NoKey);
     __m512i       best  = noKey;
+
+    // The keys are read in whole blocks
+    const auto fill = [&](int first) {
+        UNROLLED_FOR (int i = 0; i < QuietBlock; i += 16)
+            _mm512_storeu_si512(keys + first + i, noKey);
+    };
+    fill(0);
+    if (n >= QuietBlock)
+        fill(n);
 
     for (int i = 0; i < n; i += 16)
     {
@@ -476,6 +506,10 @@ sf_never_inline void MovePicker::generate_quiets() {
 
     usize n    = 0;
     int   best = NoKey;  // largest key before what is taken off afterwards
+
+    // The keys are read in whole blocks
+    for (int i = 0; i < QuietBlock; ++i)
+        keys[i] = NoKey;
 
     // Pawns
     const auto     push     = [&](Bitboard b) { return us == WHITE ? b << 8 : b >> 8; };
@@ -611,9 +645,9 @@ sf_never_inline void MovePicker::generate_quiets() {
 
     count = int(n);
 
-    // The keys are read in blocks
-    for (int i = 0; i < KeyBlock; ++i)
-        keys[n + i] = NoKey;
+    if (count >= QuietBlock)
+        for (int i = 0; i < QuietBlock; ++i)
+            keys[n + i] = NoKey;
 
     finish_quiets(best);
 }
@@ -628,32 +662,45 @@ void MovePicker::finish_quiets(int best) {
         for (int i = 0; i < count; ++i)
             keys[i] += KeyScale * (8 * (*lowPlyHistory)[ply][moves[i].raw()] / (1 + ply));
 
-    out = {};
-
     if (ply < LOW_PLY_HISTORY_SIZE || (best != NoKey && keys[-best & (KeyScale - 1)] != best))
-        best = largest_key_below(FirstKey);
+        best = largest_key_below<QuietBlock>(FirstKey);
 
     nextKey = best;
 }
 
 // Returns the largest key of the list below the given one. Often only a few of the moves are ever
 // asked for, so this costs less than to sort them.
-int MovePicker::largest_key_below(int key) const {
-
-    // A number of whole blocks, so that compilers need no loop for a remainder
-    const int end = (count + KeyBlock - 1) & -KeyBlock;
+template<int Block>
+sf_always_inline int MovePicker::largest_key_below(int key) const {
 
     // Taken as unsigned numbers, the differences to smaller keys are larger than those to others
+
+#if defined(USE_AVX2)
+    // NoKey needs no test: its difference is larger than those to keys that are not smaller, and it
+    // is always among the keys that are read, behind the last move.
+    const __m256i minusKey = _mm256_set1_epi32(-key);
+
+    __m256i largest = largest_sum<Block>(keys, minusKey);
+    for (int first = Block; first <= count; first += Block)
+        largest = _mm256_max_epu32(largest, largest_sum<Block>(keys + first, minusKey));
+
+    __m128i best =
+      _mm_max_epu32(_mm256_castsi256_si128(largest), _mm256_extracti128_si256(largest, 1));
+    best = _mm_max_epu32(best, _mm_unpackhi_epi64(best, best));
+    best = _mm_max_epu32(best, _mm_srli_epi64(best, 32));
+
+    return int(u32(_mm_cvtsi128_si32(best)) + u32(key));
+#else
     u32 best = 0;
 
-#if defined(USE_NEON) && USE_NEON >= 8
+    #if defined(USE_NEON) && USE_NEON >= 8
     // Four maxima side by side: with a single one every step would have to wait for the one before,
     // which takes two cycles on these processors
     static_assert(KeyBlock == 16);
     const uint32x4_t below      = vdupq_n_u32(u32(key));
     uint32x4_t       largest[4] = {vdupq_n_u32(0), vdupq_n_u32(0), vdupq_n_u32(0), vdupq_n_u32(0)};
 
-    ROLLED_FOR (int i = 0; i < end; i += KeyBlock)
+    ROLLED_FOR (int i = 0; i < count; i += KeyBlock)
         UNROLLED_FOR (int k = 0; k < 4; ++k)
         {
             const uint32x4_t next = vreinterpretq_u32_s32(vld1q_s32(&keys[i + 4 * k]));
@@ -663,39 +710,46 @@ int MovePicker::largest_key_below(int key) const {
 
     best =
       vmaxvq_u32(vmaxq_u32(vmaxq_u32(largest[0], largest[1]), vmaxq_u32(largest[2], largest[3])));
-#else
-    for (int i = 0; i < end; ++i)
-        best = std::max(best, u32(keys[i]) - u32(key));
-#endif
+    #else
+    // The first block is read in any case
+    int first = 0;
+    do
+        for (int i = 0; i < Block; ++i)
+            best = std::max(best, u32(keys[first + i]) - u32(key));
+    while ((first += Block) < count);
+    #endif
 
     return best >> 31 ? int(best + u32(key)) : NoKey;
+#endif
 }
 
 // Takes the next move out of the list and looks for the one after it right away: that is done
 // beside the search of the move.
+template<int Block>
 sf_always_inline Move MovePicker::next_in_order() {
 
     const Move move = moves[-nextKey & (KeyScale - 1)];
-    nextKey         = largest_key_below(nextKey);
+    nextKey         = largest_key_below<Block>(nextKey);
     return move;
 }
 
-// The same for the captures, which are taken out in next_move() itself
-sf_never_inline Move MovePicker::next_capture() { return next_in_order(); }
+// The same for the captures, which are taken out in next_move() itself, and for the quiet moves
+sf_never_inline Move MovePicker::next_capture() { return next_in_order<KeyBlock>(); }
+sf_never_inline Move MovePicker::next_quiet() { return next_in_order<QuietBlock>(); }
 
-// Returns the best quiet move that is not out yet and has a score of more than the given one,
-// but never the TT move.
+// Returns the best quiet move that is not out yet if its score is above the given one and high
+// enough for this depth, but never the TT move.
 sf_never_inline Move MovePicker::best_quiet(int score) {
 
-    while (nextKey > KeyScale * score)
-    {
-        const int number = -nextKey & (KeyScale - 1);
-        out[number / 64] |= 1ULL << (number % 64);
+    const int limit = KeyScale * std::max(score, limit_in_order() - 1);
+    if (nextKey <= limit)
+        return Move::none();
 
-        if (const Move move = next_in_order(); move != ttMove)
-            return move;
-    }
-    return Move::none();
+    if (const Move move = next_in_order<QuietBlock>(); move != ttMove)
+        return move;
+
+    // Rare enough for a call, and the keys need not stay in registers for it
+    return nextKey > limit ? next_quiet() : Move::none();
 }
 
 // Closes the gaps in the list when all quiet moves with a score of at least the limit are out:
@@ -704,7 +758,7 @@ void MovePicker::close_gaps() {
 
     restBegin = 0;
     for (int first = 0; first < count; first += 64)
-        for (u64 b = out[first / 64]; b; ++restBegin)
+        for (u64 b = larger_keys(first, nextKey); b; ++restBegin)
         {
             const int gap = first + int(pop_lsb(b));
 
@@ -712,6 +766,27 @@ void MovePicker::close_gaps() {
             moves[gap] = moves[restBegin];
         }
     rest = restBegin;
+}
+
+// One bit for each of up to 64 moves that has a larger key than the given one
+u64 MovePicker::larger_keys(int first, int key) const {
+
+    const int n    = std::min(count - first, 64);
+    u64       bits = 0;
+
+#if defined(USE_AVX2)
+    for (int i = 0; i < n; i += 8)
+    {
+        const __m256i block =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(keys + first + i));
+        const __m256i larger = _mm256_cmpgt_epi32(block, _mm256_set1_epi32(key));
+        bits |= u64(_mm256_movemask_ps(_mm256_castsi256_ps(larger))) << i;
+    }
+#else
+    for (int i = 0; i < n; ++i)
+        bits |= u64(keys[first + i] > key) << i;
+#endif
+    return bits;
 }
 
 // Returns the next one of the other quiet moves, either those above the threshold for good quiet
@@ -745,6 +820,21 @@ Move MovePicker::select(Pred filter) {
     return Move::none();
 }
 
+// Returns the best capture that does not lose too much and sets the others aside. Like the next one
+// a function of its own, so that next_move() has to save one register only.
+sf_never_inline Move MovePicker::good_capture() {
+    return select([&](Move m, int score) {
+        if (pos.see_ge(m, divide<18>(-score)))
+            return true;
+        badCaptures[badCount++] = m;
+        return false;
+    });
+}
+
+sf_never_inline Move MovePicker::probcut_capture() {
+    return select([&](Move m, int) { return pos.see_ge(m, threshold); });
+}
+
 #if defined(USE_NEON)
 // The move that will be given out next if nothing changes, only to fetch data for it. There is no
 // list yet while the move of the transposition table is searched.
@@ -765,8 +855,6 @@ Move MovePicker::peek() const {
 // picking the move with the highest score from a list of generated moves.
 Move MovePicker::next_move() {
 
-    // Quiet moves with at least this score are given out in descending order
-    const int limit = -3560 * depth;
 dispatch:
     switch (stage)
     {
@@ -778,30 +866,16 @@ dispatch:
     case INIT_FIRST_STAGE :
         if (first_stage == EVASION)
             generate_and_score<EVASIONS>();
-        else if (first_stage == GOOD_CAPTURE)
-        {
-            // The quiet moves come next, if no capture is good enough
-            if (!skipQuiets)
-                prefetch_history_rows();
-            generate_and_score<CAPTURES>();
-
-            stage = GOOD_CAPTURE;
-            goto good_capture;
-        }
         else
             generate_and_score<CAPTURES>();
 
         stage = first_stage;
-        goto dispatch;
+        if (first_stage != GOOD_CAPTURE)
+            goto dispatch;
+        [[fallthrough]];
 
     case GOOD_CAPTURE :
-good_capture:
-        if (const Move move = select([&](Move m, int score) {
-                if (pos.see_ge(m, divide<18>(-score)))
-                    return true;
-                badCaptures[badCount++] = m;
-                return false;
-            }))
+        if (const Move move = good_capture())
             return move;
 
         if (!skipQuiets)
@@ -813,10 +887,10 @@ good_capture:
     case GOOD_QUIET :
         if (!skipQuiets)
         {
-            if (const Move move = best_quiet(std::max(GoodQuietThreshold, limit - 1)))
+            if (const Move move = best_quiet(GoodQuietThreshold))
                 return move;
 
-            if (limit > GoodQuietThreshold)
+            if (limit_in_order() > GoodQuietThreshold)
                 close_gaps();
         }
 
@@ -824,7 +898,7 @@ good_capture:
         [[fallthrough]];
 
     case GOOD_REST :
-        if (!skipQuiets && limit > GoodQuietThreshold)
+        if (!skipQuiets && limit_in_order() > GoodQuietThreshold)
             if (const Move move = next_rest<true>())
                 return move;
 
@@ -841,9 +915,9 @@ good_capture:
     case BAD_QUIET :
         if (!skipQuiets)
         {
-            if (limit <= GoodQuietThreshold)
+            if (limit_in_order() <= GoodQuietThreshold)
             {
-                if (const Move move = best_quiet(limit - 1))
+                if (const Move move = best_quiet(NoScore))
                     return move;
 
                 close_gaps();
@@ -862,7 +936,7 @@ good_capture:
         return select([](Move, int) { return true; });
 
     case PROBCUT :
-        return select([&](Move m, int) { return pos.see_ge(m, threshold); });
+        return probcut_capture();
 
     default :
         assert(false);

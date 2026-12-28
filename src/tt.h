@@ -19,6 +19,7 @@
 #ifndef TT_H_INCLUDED
 #define TT_H_INCLUDED
 
+#include <cassert>
 #include <tuple>
 
 #include "misc.h"
@@ -41,8 +42,31 @@ struct Cluster;
 // writes to the global table.
 
 
-// A copy of the data already in an entry (possibly collided). Probes and reads
-// are racy and non-atomic, possibly resulting in inconsistent data.
+// An entry has 8 bytes, from the lowest bit on:
+//
+// depth       8 bit
+// generation  5 bit
+// bound type  2 bit
+// pv node     1 bit
+// move       16 bit
+// value      16 bit
+// evaluation 16 bit
+//
+// The depth is stored with an offset of DEPTH_NONE, so that zero means that there is no entry.
+constexpr int GENERATION_BITS = 5;
+constexpr int GENERATION_MASK = (1 << GENERATION_BITS) - 1;
+
+constexpr int GENERATION_SHIFT = 8;
+constexpr int BOUND_SHIFT      = GENERATION_SHIFT + GENERATION_BITS;
+constexpr int PV_SHIFT         = BOUND_SHIFT + 2;
+constexpr int MOVE_SHIFT       = 16;
+constexpr int VALUE_SHIFT      = 32;
+constexpr int EVAL_SHIFT       = 48;
+constexpr u64 MOVE_MASK        = 0xFFFFULL << MOVE_SHIFT;
+
+
+// A copy of the data already in an entry (possibly collided). The key is read and
+// written on its own, so that it may belong to another entry.
 struct TTData {
     Move  move;
     Value value, eval;
@@ -69,14 +93,33 @@ struct TTData {
 // important than the old.
 struct TTWriter {
    public:
-    void write(Key k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, u8 generation8);
-    void penalize(int penalty);  // decrement stored depth by the penalty
+    void write(Key k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, u8 generation8) const {
+        assert(d > DEPTH_NONE);
+        assert(d - DEPTH_NONE < 256);
+        assert(generation8 <= GENERATION_MASK);  // TT::new_search() plays nice
+
+        const u32 low = u32(d - DEPTH_NONE) | u32(generation8) << GENERATION_SHIFT
+                      | u32(b) << BOUND_SHIFT | u32(pv) << PV_SHIFT | u32(m.raw()) << MOVE_SHIFT;
+        const u32 high = u32(u16(v)) | u32(ev) << (EVAL_SHIFT - VALUE_SHIFT);
+        write(cluster, index, k, u64(high) << VALUE_SHIFT | low);
+    }
+
+    // Decrements the stored depth by the penalty
+    void penalize(int penalty) const { penalize(cluster, index, penalty); }
 
    private:
     friend class TranspositionTable;
+
+    // The members are handed over by value. If a function got the address of a TTWriter, the compiler
+    // would have to keep it in memory, and with it all that TranspositionTable::probe() returns.
+    static void write(Cluster* cluster, usize index, Key k, u64 data);
+    static void penalize(Cluster* cluster, usize index, int penalty);
+
     Cluster* cluster;
-    int      index;
-    TTWriter(Cluster* cl, int idx);
+    usize    index;
+    TTWriter(Cluster* cl, usize idx) :
+        cluster(cl),
+        index(idx) {}
 };
 
 

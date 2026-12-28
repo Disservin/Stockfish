@@ -35,59 +35,30 @@
 namespace Stockfish {
 
 
-// TTEntry struct is the 8 bytes transposition table entry, defined as:
-//
-// depth       8 bit
-// pv node     1 bit
-// bound type  2 bit
-// generation  5 bit
-// move       16 bit
-// value      16 bit
-// evaluation 16 bit
-//
-// The 21-bit keys are packed separately in Cluster::keys.
-//
-// We use `bool(depth8)` as the cheap internal occupancy check, corresponding
-// to `depth == DEPTH_NONE` externally, so we offset the internal depth by DEPTH_NONE.
-//
-// Pv, bound and generation are packed in a single byte.
-
-static constexpr u8 GENERATION_BITS = 5;
-static constexpr u8 GENERATION_MASK = (1 << GENERATION_BITS) - 1;
-static constexpr u8 BOUND_SHIFT     = GENERATION_BITS;
-static constexpr u8 BOUND_MASK      = 0b11 << BOUND_SHIFT;
-static constexpr u8 PV_SHIFT        = BOUND_SHIFT + 2;
-static constexpr u8 PV_MASK         = 1 << PV_SHIFT;
-
+// A transposition table entry, see tt.h for what is where in it. It is read and written in one go.
 struct TTEntry {
+
+    static constexpr int   stored_depth(u64 e) { return u8(e); }
+    static constexpr int   generation(u64 e) { return (e >> GENERATION_SHIFT) & GENERATION_MASK; }
+    static constexpr Bound bound(u64 e) { return Bound((e >> BOUND_SHIFT) & 3); }
+    static constexpr bool  is_pv(u64 e) { return (e >> PV_SHIFT) & 1; }
+    static constexpr Value value(u64 e) { return i16(e >> VALUE_SHIFT); }
 
     // Extract data from the TT entry. We have to convert TT internal bitfields
     // to external types.
-    TTData read(u8 storedDepth) const {
-        const u8 flags = genBound8;
-        return TTData{Move(move16),
-                      Value(value16),
-                      Value(eval16),
-                      Depth(DEPTH_NONE + storedDepth),
-                      Bound((flags & BOUND_MASK) >> BOUND_SHIFT),
-                      bool(flags & PV_MASK)};
+    static TTData read(u64 e) {
+        return TTData{Move(u16(e >> MOVE_SHIFT)),   value(e), Value(i64(e) >> EVAL_SHIFT),
+                      DEPTH_NONE + stored_depth(e), bound(e), is_pv(e)};
     }
 
-    // Check if the TT entry is occupied
-    bool is_occupied() const { return bool(depth8); }
+    // Returns the age of an entry. We count generations like clocks count hours,
+    // i.e. we require 0 - 1 == 31. Unsigned subtraction guarantees the required
+    // borrowing.
+    static constexpr int relative_age(u64 e, int curr_generation) {
+        return unsigned(curr_generation - generation(e)) & GENERATION_MASK;
+    }
 
-    // Return TT entry age
-    u8 relative_age(const u8 curr_generation) const;
-
-   private:
-    friend class TranspositionTable;
-    friend struct TTWriter;
-
-    RelaxedAtomic<u8>   depth8;
-    RelaxedAtomic<u8>   genBound8;
-    RelaxedAtomic<Move> move16;
-    RelaxedAtomic<i16>  value16;
-    RelaxedAtomic<i16>  eval16;
+    RelaxedAtomic<u64> data;
 };
 
 // A TranspositionTable is an array of Cluster, of size clusterCount. Each
@@ -110,67 +81,62 @@ struct Cluster {
 static_assert(sizeof(Cluster) == 32, "Suboptimal Cluster size");
 
 // Populates the TTEntry and its key with a new node's data, possibly overwriting
-// an old position. The update is non-atomic and can be racy. We convert external
-// types to internal bitfields.
-void TTWriter::write(
-  Key k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, u8 curr_generation) {
+// an old position. The update can be racy.
+void TTWriter::write(Cluster* cluster, usize index, Key k, u64 data) {
 
-    const int shift   = KeyBits * index;
+    const int shift   = KeyBits * int(index);
     const u64 keys    = cluster->keys;
     const u64 keyDiff = ((keys >> shift) ^ k) & KeyMask;
-    auto&     entry   = cluster->entry[index];
+    auto&     entry   = cluster->entry[index].data;
+
+    if (keyDiff)
+    {
+        cluster->keys = keys ^ (keyDiff << shift);
+        entry         = data;
+        return;
+    }
+
+    const u64 old = entry;
 
     // Preserve the old ttmove if we don't have a new one
-    if (m || keyDiff)
-        entry.move16 = m;
+    if (!(data & MOVE_MASK))
+        data |= old & MOVE_MASK;
 
     // Overwrite less valuable entries (cheapest checks first)
-    if (b == BOUND_EXACT || keyDiff || d - DEPTH_NONE + 2 * pv > entry.depth8 - 4
-        || entry.relative_age(curr_generation))
+    const int depth8 = TTEntry::stored_depth(old);
+    if (TTEntry::bound(data) == BOUND_EXACT
+        || TTEntry::stored_depth(data) + 2 * TTEntry::is_pv(data) > depth8 - 4
+        || TTEntry::relative_age(old, TTEntry::generation(data)))
     {
-        assert(d > DEPTH_NONE);
-        assert(d - DEPTH_NONE < 256);
-        assert(curr_generation <= GENERATION_MASK);  // TT::new_search() plays nice
-
-        cluster->keys   = keys ^ (keyDiff << shift);
-        entry.depth8    = u8(d - DEPTH_NONE);
-        entry.genBound8 = u8(curr_generation | b << BOUND_SHIFT | u8(pv) << PV_SHIFT);
-        entry.value16   = i16(v);
-        entry.eval16    = i16(ev);
+        entry = data;
+        return;
     }
+
+    // Only the move is new
+    u64 kept = (old & ~MOVE_MASK) | (data & MOVE_MASK);
 
     // Secondary aging. Important for elementary mate finding.
     // (*Scaler) Secondary aging on entries relevant to singular extensions
     // generally scales poorly and requires VVLTC verification.
-    else if (entry.depth8 + DEPTH_NONE >= 5
-             && Bound((entry.genBound8 & BOUND_MASK) >> BOUND_SHIFT) != BOUND_EXACT)
+    if (depth8 + DEPTH_NONE >= 5 && TTEntry::bound(old) != BOUND_EXACT)
     {
-        auto v16 = entry.value16;
+        const Value v = TTEntry::value(old);
 
         // Guard against racy underflows, default to "unoccupied"
-        if (std::abs(v16) < VALUE_INFINITE && is_decisive(v16))
-            entry.depth8 = std::max(int(entry.depth8) - 1, 0);
+        if (std::abs(v) < VALUE_INFINITE && is_decisive(v))
+            --kept;
     }
+
+    if (kept != old)
+        entry = kept;
 }
-
-// Returns this entry's age. We count generations like clocks count hours,
-// i.e. we require 0 - 1 == 31. Unsigned subtraction guarantees the required
-// borrowing regardless of the upper pv/bound bits.
-u8 TTEntry::relative_age(const u8 curr_generation) const {
-    return (curr_generation - genBound8) & GENERATION_MASK;
-}
-
-
-// TTWriter is but a very thin wrapper around the pointer
-TTWriter::TTWriter(Cluster* cl, int idx) :
-    cluster(cl),
-    index(idx) {}
 
 // Flag a TTEntry as useless (decrementing the stored depth by the given penalty)
-void TTWriter::penalize(int penalty) {
-    auto& entry = cluster->entry[index];
+void TTWriter::penalize(Cluster* cluster, usize index, int penalty) {
+    auto&     entry = cluster->entry[index].data;
+    const u64 old   = entry;
     // Guard against racy underflows, default to "unoccupied"
-    entry.depth8 = std::max(int(entry.depth8) - penalty, 0);
+    entry = old - std::min(TTEntry::stored_depth(old), penalty);
 }
 
 
@@ -245,8 +211,10 @@ int TranspositionTable::hashfull(int maxAge) const {
     int cnt = 0;
     for (int i = 0; i < 1000; ++i)
         for (int j = 0; j < ClusterSize; ++j)
-            cnt += int(table[i].entry[j].is_occupied())
-                 & (table[i].entry[j].relative_age(generation8) <= maxAge);
+        {
+            const u64 e = table[i].entry[j].data;
+            cnt += TTEntry::stored_depth(e) && TTEntry::relative_age(e, generation8) <= maxAge;
+        }
 
     return cnt / ClusterSize;
 }
@@ -255,7 +223,7 @@ int TranspositionTable::hashfull(int maxAge) const {
 // Must be called at the beginning of each root search to track entry aging
 void TranspositionTable::new_search() {
     ++generation8;
-    // Don't overflow into the other bits of TTEntry::genBound8
+    // Don't overflow into the other bits of an entry
     generation8 &= GENERATION_MASK;
 }
 
@@ -287,22 +255,28 @@ std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(const Key key) cons
     if (matches)
     {
         static_assert(KeyBits == 21, "Index computation below assumes KeyBits == 21");
-        const int i = (int(lsb(matches)) >> 4) - 1;
+        const usize i = (usize(lsb(matches)) >> 4) - 1;
         // This gap is the main place for read races.
-        // After `read()` completes, that copy is final, but may be self-inconsistent.
-        if (const u8 depth = tte[i].depth8)
-            return {true, tte[i].read(depth), TTWriter(cluster, i)};
+        // Once the entry is read, that copy is final.
+        const u64 e = tte[i].data;
+        if (TTEntry::stored_depth(e))
+            return {true, TTEntry::read(e), TTWriter(cluster, i)};
 
         return {false, TTData{Move::none(), VALUE_NONE, VALUE_NONE, DEPTH_NONE, BOUND_NONE, false},
                 TTWriter(cluster, i)};
     }
 
     // Find an entry to be replaced according to the replacement strategy
-    int replace      = 0;
-    int replaceValue = tte[0].depth8 - 8 * tte[0].relative_age(generation8);
-    for (int i = 1; i < ClusterSize; ++i)
+    const auto worth = [&](usize i) {
+        const u64 e = tte[i].data;
+        return TTEntry::stored_depth(e) - 8 * TTEntry::relative_age(e, generation8);
+    };
+
+    usize replace      = 0;
+    int   replaceValue = worth(0);
+    for (usize i = 1; i < ClusterSize; ++i)
     {
-        const int value = tte[i].depth8 - 8 * tte[i].relative_age(generation8);
+        const int value = worth(i);
         if (replaceValue > value)
         {
             replace      = i;
