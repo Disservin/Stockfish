@@ -113,10 +113,84 @@ class AffineTransformSparseInput {
         return h;
     }
 
+#if defined(USE_SUMS_OF_FOUR)
+    // Without a dot product instruction, widening the sums of two products from 16 to 32 bits costs
+    // as many multiplications as the products themselves, and many CPUs have a single unit for
+    // them. Here four blocks are summed up in 16 bits first. Nothing can overflow, whatever the
+    // weights are, as long as the inputs of every 16-bit lane add up to less than 255 (or 256). The
+    // sums are kept with saturation, and if one has reached 255, the result is not used.
+    sf_always_inline bool propagate_by_fours(const InputType*       input,
+                                             OutputType*            output,
+                                             const NNZInfo<InDims>& nnzInfo) const {
+        constexpr IndexType NumRegs = OutputDimensions / 8;
+
+        u8        list[InputDimensions / ChunkSize + 8];
+        const u8* end = nnzInfo.write_indices(list);
+
+        const __m256i ones = _mm256_set1_epi16(1);
+        const __m256i swap =
+          _mm256_set1_epi64x(0x0607040502030001);  // the two bytes of every 16-bit lane
+
+        const i8*   weights_cp = weights;
+        const auto* bias       = reinterpret_cast<const __m256i*>(biases);
+
+    #if defined(__GNUC__)
+        // GCC would add the offset of the weights in the layer to every address
+        asm("" : "+r"(weights_cp));
+    #endif
+
+        __m256i largest = _mm256_setzero_si256();
+        __m256i acc[NumRegs];
+        UNROLLED_FOR (IndexType k = 0; k < NumRegs; ++k)
+            acc[k] = bias[k];
+
+        ROLLED_FOR (const u8* group = list; group < end; group += 4)
+        {
+            const __m256i* col[4];
+            __m256i        in[4];
+            UNROLLED_FOR (IndexType j = 0; j < 4; ++j)
+            {
+                const isize i = group[j];
+                in[j]         = _mm256_set1_epi32(load_as<i32>(input + i * isize(ChunkSize)));
+                col[j]        = reinterpret_cast<const __m256i*>(
+                  &weights_cp[i * isize(OutputDimensions * ChunkSize)]);
+            }
+    #if defined(__GNUC__)
+            // GCC would fold the offsets of the registers into the indices, more adds for each
+            asm("" : "+r"(col[0]), "+r"(col[1]), "+r"(col[2]), "+r"(col[3]));
+    #endif
+
+            __m256i inputs =
+              _mm256_adds_epu8(_mm256_adds_epu8(in[0], in[1]), _mm256_adds_epu8(in[2], in[3]));
+            inputs  = _mm256_adds_epu8(inputs, _mm256_shuffle_epi8(inputs, swap));
+            largest = _mm256_max_epu8(largest, inputs);
+
+            UNROLLED_FOR (IndexType k = 0; k < NumRegs; ++k)
+            {
+                __m256i sum = _mm256_maddubs_epi16(in[0], col[0][k]);
+                UNROLLED_FOR (IndexType j = 1; j < 4; ++j)
+                    sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(in[j], col[j][k]));
+                acc[k] = _mm256_add_epi32(acc[k], _mm256_madd_epi16(sum, ones));
+            }
+        }
+
+        auto* out = reinterpret_cast<__m256i*>(output);
+        UNROLLED_FOR (IndexType k = 0; k < NumRegs; ++k)
+            out[k] = acc[k];
+
+        return !_mm256_movemask_epi8(_mm256_cmpeq_epi8(largest, _mm256_set1_epi8(-1)));
+    }
+#endif
+
     // Forward propagation
     void propagate(const InputType*                        input,
                    OutputType*                             output,
                    [[maybe_unused]] const NNZInfo<InDims>& nnzInfo) const {
+
+#if defined(USE_SUMS_OF_FOUR)
+        if (propagate_by_fours(input, output, nnzInfo))
+            return;
+#endif
 
 #if (defined(USE_SSSE3) || defined(USE_LSX) || defined(USE_LASX) || (USE_NEON >= 8))
     #if defined(USE_AVX512)
@@ -331,12 +405,16 @@ class AffineTransformSparseInput {
                 const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
                 const invec_t in1  = vec_load_32(base_addr + i1 * sizeof(i32));
                 const invec_t in2  = vec_load_32(base_addr + i2 * sizeof(i32));
-                const auto    col0 = reinterpret_cast<const invec_t*>(
+                auto          col0 = reinterpret_cast<const invec_t*>(
                   &weights_base[i0 * OutputDimensions * ChunkSize]);
-                const auto col1 = reinterpret_cast<const invec_t*>(
+                auto col1 = reinterpret_cast<const invec_t*>(
                   &weights_base[i1 * OutputDimensions * ChunkSize]);
-                const auto col2 = reinterpret_cast<const invec_t*>(
+                auto col2 = reinterpret_cast<const invec_t*>(
                   &weights_base[i2 * OutputDimensions * ChunkSize]);
+            #if defined(__GNUC__)
+                // One address for each column, not one for each of its vectors
+                asm("" : "+r"(col0), "+r"(col1), "+r"(col2));
+            #endif
                 UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
                 {
                     vec_add_dpbusd_32(acc[l], in0, col0[l]);

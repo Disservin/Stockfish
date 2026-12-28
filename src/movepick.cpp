@@ -80,9 +80,6 @@ constexpr auto ScaledPieceValue = [] {
     return values;
 }();
 
-using HistoryRow     = MultiArray<StatsEntry<i16, 30000, true>, SQUARE_NB>;
-using PawnHistoryRow = MultiArray<StatsEntry<i16, 8192, true>, SQUARE_NB>;
-
 #ifdef USE_AVX512ICL
 // The sums 2 * pawnHistory + continuation histories, one row of 64 squares for each piece type,
 // in the order in which the unpack instructions leave them
@@ -161,14 +158,17 @@ alignas(64) constexpr auto LesserBits  = by_piece([](int pt) {
                         : 0;
 });
 #else
-// The sums 2 * pawnHistory + continuation histories for one type of piece
-struct QuietRow {
-    sf_always_inline int operator[](Square s) const {
-        return 2 * ph[s] + c0[s] + c1[s] + c2[s] + c3[s] + c5[s];
+// The sums 2 * pawnHistory + continuation histories for the moves of one side. A type of piece and
+// a square make a cell, so that one number leads to the right place in all six tables.
+struct QuietSums {
+    static constexpr usize cell(PieceType pt, Square s) { return SQUARE_NB * usize(pt) + s; }
+
+    sf_always_inline int operator[](usize c) const {
+        return 2 * ph[c] + c0[c] + c1[c] + c2[c] + c3[c] + c5[c];
     }
 
-    const PawnHistoryRow& ph;
-    const HistoryRow &    c0, &c1, &c2, &c3, &c5;
+    const StatsEntry<i16, 8192, true>* ph;
+    const StatsEntry<i16, 30000, true>*c0, *c1, *c2, *c3, *c5;
 };
 #endif
 
@@ -405,16 +405,15 @@ void MovePicker::generate_quiets() {
     threatByLesser[QUEEN] = threats[ROOK] | threatByLesser[ROOK];
     threatByLesser[KING]  = 0;
 
-    const auto& pawnHist = sharedHistory->pawn_entry(pos);
-    const auto  row_of   = [&](PieceType pt) {
-        const Piece pc = make_piece(us, pt);
-        return QuietRow{pawnHist[pc],
-                        (*continuationHistory[0])[pc],
-                        (*continuationHistory[1])[pc],
-                        (*continuationHistory[2])[pc],
-                        (*continuationHistory[3])[pc],
-                        (*continuationHistory[5])[pc]};
-    };
+    // The first cells of our pieces
+    const Piece     none = make_piece(us, NO_PIECE_TYPE);
+    const auto&     ch   = continuationHistory;
+    const QuietSums sums{&sharedHistory->pawn_entry(pos)[none][SQ_A1],
+                         &(*ch[0])[none][SQ_A1],
+                         &(*ch[1])[none][SQ_A1],
+                         &(*ch[2])[none][SQ_A1],
+                         &(*ch[3])[none][SQ_A1],
+                         &(*ch[5])[none][SQ_A1]};
 
     // Bonus for a piece that is attacked by a lesser one
     const auto standing = [&](PieceType pt, Square from) {
@@ -429,12 +428,11 @@ void MovePicker::generate_quiets() {
         return popcount(targets & (square_bb(to) - 1));
     };
 
-    int n    = 0;
-    int best = NoKey;  // largest key before what is taken off afterwards
+    usize n    = 0;
+    int   best = NoKey;  // largest key before what is taken off afterwards
 
     // Pawns
     const auto     push     = [&](Bitboard b) { return us == WHITE ? b << 8 : b >> 8; };
-    const auto     pawnRow  = row_of(PAWN);
     const int      up       = pawn_push(us);
     const Bitboard pawns    = pos.pieces(us, PAWN) & (~pinned | file_bb(ksq));
     const Bitboard checks   = pos.check_squares(PAWN);
@@ -445,15 +443,17 @@ void MovePicker::generate_quiets() {
     for (int step = up; step != 3 * up; step += up)
     {
         const Bitboard targets = step == up ? single & ~lastRank : twice;
-        const int      first   = n;
+        const int      first   = int(n);
 
+        // A pawn move is 64 * (to - step) + to
         for (Bitboard b = targets; b; ++n)
         {
-            const Square to = pop_lsb(b);
-            const Move   m(Square(to - step), to);
+            const Square to    = pop_lsb(b);
+            const usize  m     = 65 * usize(to) - 64 * step;
+            const int    value = sums[sums.cell(PAWN, to)] + 2 * mainHist[m];
 
-            moves[n] = m;
-            keys[n]  = KeyScale * (pawnRow[to] + 2 * mainHist[m.raw()]) - n;
+            moves[n] = Move(u16(m));
+            keys[n]  = KeyScale * value - int(n);
             best     = std::max(best, keys[n]);
         }
 
@@ -471,14 +471,14 @@ void MovePicker::generate_quiets() {
     for (Bitboard b = single & lastRank; b;)
     {
         const Square to = pop_lsb(b), from = Square(to - up);
-        const int    value = standing(PAWN, from) + pawnRow[to];
+        const int    value = standing(PAWN, from) + sums[sums.cell(PAWN, to)];
 
         for (PieceType pt : {ROOK, BISHOP, KNIGHT})
         {
             const Move m = Move::make<PROMOTION>(from, to, pt);
 
             moves[n] = m;
-            keys[n]  = KeyScale * (value + 2 * mainHist[m.raw()]) - n;
+            keys[n]  = KeyScale * (value + 2 * mainHist[m.raw()]) - int(n);
             best     = std::max(best, keys[n]);
             ++n;
         }
@@ -493,7 +493,6 @@ void MovePicker::generate_quiets() {
         if (!(free | tied))
             continue;
 
-        const auto     row     = row_of(pt);
         const Bitboard lesser  = threatByLesser[pt];
         const int      penalty = ScaledPieceValue<LesserWeight>[pt];
 
@@ -511,18 +510,23 @@ void MovePicker::generate_quiets() {
             if (pt == KING)
                 targets &= ~attacked;
 
-            const int base  = standing(pt, from);
-            const int first = n;
+            const int first = int(n);
+
+            // What the piece brings along to a square, without and with a lesser piece attacking it,
+            // and its row of the main history for squares without and with an attack on them
+            const int  base    = standing(pt, from);
+            const int  start[] = {base, base - penalty};
+            const auto origin  = usize(Move(from, SQ_A1).raw());
+            const auto mainRow = &mainHist[origin];
 
             for (Bitboard b = targets; b; ++n)
             {
                 const Square to = pop_lsb(b);
-                const Move   m(from, to);
-                const int    value = base - (penalty & -int(lesser >> to & 1)) + row[to]
-                                + 2 * mainHist[m.raw()];
+                const int    value =
+                  start[lesser >> to & 1] + sums[sums.cell(pt, to)] + 2 * mainRow[to];
 
-                moves[n] = m;
-                keys[n]  = KeyScale * value - n;
+                moves[n] = Move(u16(origin + to));
+                keys[n]  = KeyScale * value - int(n);
                 best     = std::max(best, keys[n]);
             }
 
@@ -549,16 +553,16 @@ void MovePicker::generate_quiets() {
             {
                 const Move m = Move::make<CASTLING>(ksq, rookSquare);
                 const int  value =
-                  standing(KING, ksq) + row_of(KING)[rookSquare] + 2 * mainHist[m.raw()];
+                  standing(KING, ksq) + sums[sums.cell(KING, rookSquare)] + 2 * mainHist[m.raw()];
 
                 moves[n] = m;
-                keys[n]  = KeyScale * value - n;
+                keys[n]  = KeyScale * value - int(n);
                 best     = std::max(best, keys[n]);
                 ++n;
             }
         }
 
-    count = n;
+    count = int(n);
 
     // The keys are read in blocks
     for (int i = 0; i < KeyBlock; ++i)

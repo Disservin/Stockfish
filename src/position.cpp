@@ -113,6 +113,11 @@ inline std::array<u8, 32> pack_pieces(const std::array<Piece, SQUARE_NB>& arr) {
     return p;
 }
 
+// Puts a piece on an empty square of the packed board, or takes it from there
+inline void toggle_nibble(std::array<u8, 32>& p, Square s, int pc) {
+    p[int(s) & 31] ^= u8(pc << ((int(s) & 32) >> 3));
+}
+
 inline void swap_nibble(std::array<u8, 32>& p, Square s1, Square s2) {
     int i1 = int(s1) & 31, sh1 = (int(s1) & 0x20) >> 3;
     int i2 = int(s2) & 31, sh2 = (int(s2) & 0x20) >> 3;
@@ -838,11 +843,8 @@ bool Position::legal(Move m) const {
 }
 
 
-// Tests whether a legal move gives a check
-bool Position::gives_check(Move m) const {
-
-    assert(m.is_ok());
-    assert(color_of(moved_piece(m)) == sideToMove);
+// The other half of gives_check(): moves of blockers, castling, promotions and en passant
+bool Position::gives_special_check(Move m) const {
 
     Square from = m.from_sq();
     Square to   = m.to_sq();
@@ -1162,7 +1164,17 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     // King attacks used for fast check detection are computed when needed
     clear_extra_bitboards();
 
-    st->piecePlacement = pack_pieces(board);
+    // Only the squares that have changed: to read the whole board right after some of its bytes
+    // have been written has to wait for these writes.
+    if (m.type_of() == NORMAL)
+    {
+        st->piecePlacement = previousSt->piecePlacement;
+        toggle_nibble(st->piecePlacement, from, pc);
+        toggle_nibble(st->piecePlacement, to, pc ^ captured);
+        assert(st->piecePlacement == pack_pieces(board));
+    }
+    else
+        st->piecePlacement = pack_pieces(board);
 
     // Calculate the repetition info. It is the ply distance from the previous
     // occurrence of the same position, negative in the 3-fold case, or zero
@@ -1682,8 +1694,9 @@ void Position::undo_null_move() {
 
 
 // Tests if the SEE (Static Exchange Evaluation)
-// value of the move is greater or equal to the given threshold. We'll use an
-// algorithm similar to alpha-beta pruning with a null window.
+// value of the move is greater or equal to the given threshold. Most moves are
+// decided here, by the values of the two pieces and by the squares the opponent
+// attacks, only the others need the exchange itself.
 bool Position::see_ge(Move m, int threshold) const {
 
     assert(m.is_ok());
@@ -1692,9 +1705,10 @@ bool Position::see_ge(Move m, int threshold) const {
     if (m.type_of() != NORMAL)
         return VALUE_ZERO >= threshold;
 
-    Square from = m.from_sq(), to = m.to_sq();
+    const Square from = m.from_sq(), to = m.to_sq();
 
     assert(piece_on(from) != NO_PIECE);
+    assert(color_of(piece_on(from)) == sideToMove);
 
     int swap = PieceValue[piece_on(to)] - threshold;
     if (swap < 0)
@@ -1704,7 +1718,36 @@ bool Position::see_ge(Move m, int threshold) const {
     if (swap <= 0)
         return true;
 
-    assert(color_of(piece_on(from)) == sideToMove);
+    // The opponent can take back only if it attacks the target square, or the
+    // origin of the move, where a line to the target may open.
+    const Bitboard attacked = st->threats[ALL_PIECES];
+    if (!(attacked & (square_bb(from) | to)) && attacked)
+        return true;
+
+    return exchange_ge(from, to, swap);
+}
+
+// The second half of see_ge(): plays out the captures on the target square. We'll
+// use an algorithm similar to alpha-beta pruning with a null window. The value of
+// the moved piece minus what the move may still lose is in swap, which is positive.
+bool Position::exchange_ge(Square from, Square to, int swap) const {
+
+    // The threats look through our king and do not know about pinned pieces
+    if (const Bitboard* t = st->threats; t[ALL_PIECES])
+    {
+        // Only a slider that attacks the origin of the move can attack the target
+        // after it, and not before
+        if (!(t[ALL_PIECES] & to) && !((t[BISHOP] | t[ROOK] | t[QUEEN]) & from))
+            return true;
+
+        // The move fails at once if a piece of less value than swap attacks the target
+        const Bitboard lesser =
+          (swap > PawnValue ? t[PAWN] : 0) | (swap > KnightValue ? t[KNIGHT] : 0)
+          | (swap > BishopValue ? t[BISHOP] : 0) | (swap > RookValue ? t[ROOK] : 0);
+        if ((lesser & to) && !checkers() && !pinners(sideToMove))
+            return false;
+    }
+
     Bitboard occupied  = pieces() ^ from ^ to;  // xoring to is important for pinned piece logic
     Color    stm       = sideToMove;
     Bitboard attackers = attackers_to(to, occupied);
